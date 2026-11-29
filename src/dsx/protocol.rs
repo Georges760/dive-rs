@@ -1,9 +1,10 @@
 //! Pelagic packet protocol of the Apeks DSX (shared with the Aqualung i330R).
 //!
 //! Ported from libdivecomputer `pelagic_i330r.c` and cross-checked against
-//! DiverLog+ 1.4.9. Not yet run against a device.
+//! DiverLog+ 1.4.9; the settings and the clock follow what DiverLog+ sends.
 
 use anyhow::{bail, Result};
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use uuid::Uuid;
 
 use crate::ble::BleConnection;
@@ -20,6 +21,8 @@ const FLAG_NONE: u8 = 0x00;
 const FLAG_REQUEST: u8 = 0x40;
 const FLAG_DATA: u8 = 0x80;
 const FLAG_LAST: u8 = 0xC0;
+/// On a data packet: more data packets follow
+const FLAG_MORE: u8 = 0x20;
 
 const CMD_ACCESS_REQUEST: u8 = 0xFA;
 const CMD_ACCESS_CODE: u8 = 0xFB;
@@ -28,9 +31,11 @@ const CMD_WAKEUP_RDWR: u8 = 0x22;
 const CMD_READ_HW_CAL: u8 = 0x27;
 const CMD_READ_EXFLASHMAP: u8 = 0x2F;
 const CMD_READ_FLASH: u8 = 0x0D;
+const CMD_SET_CLOCK: u8 = 0x24;
 
 const RSP_READY: u8 = 1;
 const RSP_DONE: u8 = 2;
+const RSP_CONTINUE: u8 = 5;
 const RSP_NO_PASSCODE: u8 = 12;
 
 const HEADER_LEN: usize = 5;
@@ -60,6 +65,7 @@ impl std::fmt::Display for ResponseCode {
         let name = match self.code {
             1 => "ready",
             2 => "done",
+            5 => "send the rest",
             6 => "no read/write access",
             7 => "unknown command",
             12 => "no passcode required",
@@ -282,9 +288,9 @@ pub async fn wakeup(conn: &mut BleConnection) -> Result<DeviceId> {
 /// Read a 256-byte block that ends with its CRC16.
 async fn read_block(conn: &mut BleConnection, cmd: u8, args: &[u8; 9]) -> Result<Vec<u8>> {
     let block = transfer(conn, cmd, FLAG_REQUEST, args, 256, RSP_DONE).await?;
-    let stored = u16::from_be_bytes([block[254], block[255]]);
-    let computed = crc16_ccitt(&block[..254]);
-    if stored != computed {
+    if !block_crc_ok(&block) {
+        let stored = u16::from_be_bytes([block[254], block[255]]);
+        let computed = crc16_ccitt(&block[..254]);
         bail!("DSX block 0x{cmd:02X}: CRC 0x{stored:04X}, expected 0x{computed:04X}");
     }
     Ok(block)
@@ -298,6 +304,153 @@ pub async fn read_hw_cal(conn: &mut BleConnection) -> Result<Vec<u8>> {
 /// Flash map block; holds the logbook and profile ring pointers.
 pub async fn read_flash_map(conn: &mut BleConnection) -> Result<Vec<u8>> {
     read_block(conn, CMD_READ_EXFLASHMAP, &[0; 9]).await
+}
+
+/// The three blocks of settings, 256 bytes each, read and written whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsBlock {
+    /// General settings: language, units, sound, dive mode, display
+    User,
+    /// Dive settings: gradient factors, stops, alarms, PO2, transmitters
+    Scuba,
+    /// Gases of each mode and the transmitter of each gas
+    Gases,
+}
+
+impl SettingsBlock {
+    pub const ALL: [SettingsBlock; 3] = [Self::User, Self::Scuba, Self::Gases];
+
+    /// Read and write commands (READ_GEN_SET / WRITE_USER_SET,
+    /// READ_SCUBA_SET / WRITE_SCUBA_SET, READ_TRIMIX_SET / WRITE_TRIMIX_SET)
+    fn commands(self) -> (u8, u8) {
+        match self {
+            Self::User => (0x29, 0x2A),
+            Self::Scuba => (0x2B, 0x2C),
+            Self::Gases => (0x37, 0x38),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::User => "general",
+            Self::Scuba => "dive",
+            Self::Gases => "gases",
+        }
+    }
+}
+
+/// Read a block of settings.
+pub async fn read_settings(conn: &mut BleConnection, block: SettingsBlock) -> Result<Vec<u8>> {
+    read_block(conn, block.commands().0, &[0, 0, 0, 0, 0, 1, 0, 0, 0]).await
+}
+
+/// Write a block of settings. Its last two bytes must hold its CRC (see
+/// `seal_block`): the device would store a block that fails it.
+pub async fn write_settings(
+    conn: &mut BleConnection,
+    block: SettingsBlock,
+    data: &[u8],
+) -> Result<()> {
+    if data.len() != 256 || !block_crc_ok(data) {
+        bail!(
+            "Refusing to write a {} settings block without a valid CRC",
+            block.name()
+        );
+    }
+    let cmd = block.commands().1;
+    transfer(
+        conn,
+        cmd,
+        FLAG_REQUEST,
+        &[0, 0, 0, 0, 0x0E, 0, 0, 0, 0],
+        0,
+        RSP_READY,
+    )
+    .await?;
+    // The device answers each data packet: "send the rest", then "done"
+    let packets = data_packets(cmd, data);
+    let count = packets.len();
+    for (i, packet) in packets.into_iter().enumerate() {
+        conn.write_packet(&packet).await?;
+        let expected = if i + 1 < count {
+            RSP_CONTINUE
+        } else {
+            RSP_DONE
+        };
+        let code = response(conn, cmd).await?;
+        if code != expected {
+            return Err(ResponseCode { cmd, code }.into());
+        }
+    }
+    Ok(())
+}
+
+/// Split data into packets of at most 250 bytes, numbered from 0 in the low
+/// bits of the flag, all but the last marked as followed by more.
+fn data_packets(cmd: u8, data: &[u8]) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[u8]> = data.chunks(250).collect();
+    let last = chunks.len() - 1;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let more = if i < last { FLAG_MORE } else { 0 };
+            build_packet(cmd, FLAG_DATA | more | (i as u8 & 0x1F), chunk)
+        })
+        .collect()
+}
+
+/// Wait for the response packet of a command, and return its code.
+async fn response(conn: &mut BleConnection, cmd: u8) -> Result<u8> {
+    loop {
+        let raw = conn.recv(TIMEOUT_MS).await?;
+        let (flag, data) = parse_packet(&raw, cmd)?;
+        if flag & FLAG_LAST == FLAG_LAST {
+            return Ok(data.first().copied().unwrap_or(0));
+        }
+    }
+}
+
+/// Whether the last two bytes of a 256-byte block hold its CRC.
+pub fn block_crc_ok(block: &[u8]) -> bool {
+    block.len() == 256 && u16::from_be_bytes([block[254], block[255]]) == crc16_ccitt(&block[..254])
+}
+
+/// Write the CRC of a 256-byte block into its last two bytes.
+pub fn seal_block(block: &mut [u8]) {
+    let crc = crc16_ccitt(&block[..254]);
+    block[254..].copy_from_slice(&crc.to_be_bytes());
+}
+
+/// Set the clock of the device.
+pub async fn set_clock(conn: &mut BleConnection, time: NaiveDateTime) -> Result<()> {
+    transfer(conn, CMD_SET_CLOCK, FLAG_REQUEST, &[0; 9], 0, RSP_READY).await?;
+    transfer(
+        conn,
+        CMD_SET_CLOCK,
+        FLAG_DATA,
+        &clock_payload(time),
+        0,
+        RSP_DONE,
+    )
+    .await?;
+    Ok(())
+}
+
+/// `00 00 HH MM SS weekday DD MM YY`, in BCD but the weekday (0 = Sunday).
+fn clock_payload(time: NaiveDateTime) -> [u8; 9] {
+    let bcd = |value: u32| (((value / 10 % 10) << 4) | (value % 10)) as u8;
+    [
+        0,
+        0,
+        bcd(time.hour()),
+        bcd(time.minute()),
+        bcd(time.second()),
+        time.weekday().num_days_from_sunday() as u8,
+        bcd(time.day()),
+        bcd(time.month()),
+        bcd(time.year() as u32 % 100),
+    ]
 }
 
 /// Read `size` bytes of flash starting at `address`.
@@ -357,6 +510,40 @@ mod tests {
         packet.extend_from_slice(&[0; 10]);
         let (flag, payload) = parse_packet(&packet, CMD_ACCESS_CODE).unwrap();
         assert_eq!((flag, payload), (FLAG_LAST, &[RSP_DONE][..]));
+    }
+
+    #[test]
+    fn a_block_goes_as_250_bytes_then_the_rest() {
+        let block = [7u8; 256];
+        let packets = data_packets(0x2A, &block);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0][..5], [START, 0xA0, 0x2A, packets[0][3], 250]);
+        assert_eq!(packets[1][..5], [START, 0x81, 0x2A, packets[1][3], 6]);
+        assert!(parse_packet(&packets[1], 0x2A).is_ok());
+    }
+
+    #[test]
+    fn a_sealed_block_passes_its_crc() {
+        let mut block = [0u8; 256];
+        block[16] = 2;
+        assert!(!block_crc_ok(&block));
+        seal_block(&mut block);
+        assert!(block_crc_ok(&block));
+        block[17] = 1;
+        assert!(!block_crc_ok(&block));
+    }
+
+    #[test]
+    fn the_clock_goes_in_bcd() {
+        let time = chrono::NaiveDate::from_ymd_opt(2026, 11, 29)
+            .unwrap()
+            .and_hms_opt(10, 5, 30)
+            .unwrap();
+        // A Sunday
+        assert_eq!(
+            clock_payload(time),
+            [0, 0, 0x10, 0x05, 0x30, 0, 0x29, 0x11, 0x26]
+        );
     }
 
     #[test]

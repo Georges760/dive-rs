@@ -266,6 +266,95 @@ enum DsxCommand {
         #[arg(short = 'n', long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
         last: Option<u16>,
     },
+
+    /// Show the settings of the DSX
+    Settings {
+        /// BLE device address. If omitted, connects to first DSX found.
+        #[arg(short, long)]
+        address: Option<String>,
+
+        /// Also save them to this file, to put them back with `dsx restore`
+        #[arg(long, value_name = "FILE")]
+        save: Option<PathBuf>,
+    },
+
+    /// Set the clock of the DSX to the time of this computer
+    Clock {
+        /// BLE device address. If omitted, connects to first DSX found.
+        #[arg(short, long)]
+        address: Option<String>,
+    },
+
+    /// Change settings of the DSX. The settings as they were are saved
+    /// first, and what is written is read back.
+    Set {
+        /// BLE device address. If omitted, connects to first DSX found.
+        #[arg(short, long)]
+        address: Option<String>,
+
+        /// Dive mode
+        #[arg(long, value_enum)]
+        mode: Option<DsxMode>,
+
+        /// Gradient factors, as LOW/HIGH (with the Tech conservatism)
+        #[arg(long, value_name = "LOW/HIGH", value_parser = parse_gradient_factors)]
+        gf: Option<(u8, u8)>,
+
+        /// End pressure alarm of open circuit and sidemount, in bar: 20 to
+        /// 105 by 5, or 0 for off
+        #[arg(long, value_name = "BAR")]
+        end_pressure: Option<u8>,
+
+        /// Audible alarms (vibration stays as it is)
+        #[arg(long, value_enum)]
+        sound: Option<OnOff>,
+
+        /// Show what would change, write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Put back settings saved by `dsx settings --save` or by `dsx set`
+    Restore {
+        /// BLE device address. If omitted, connects to first DSX found.
+        #[arg(short, long)]
+        address: Option<String>,
+
+        /// File holding the settings
+        file: PathBuf,
+
+        /// Show what would change, write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DsxMode {
+    /// Open circuit
+    Oc,
+    /// Sidemount
+    Sm,
+    /// Closed circuit
+    Cc,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+fn parse_gradient_factors(s: &str) -> Result<(u8, u8), String> {
+    let (low, high) = s
+        .split_once('/')
+        .ok_or("expected LOW/HIGH, such as 70/85")?;
+    let number = |text: &str| {
+        text.trim()
+            .parse::<u8>()
+            .map_err(|e| format!("{text}: {e}"))
+    };
+    Ok((number(low)?, number(high)?))
 }
 
 #[derive(Clone, ValueEnum)]
@@ -456,7 +545,11 @@ async fn cmd_dsx(command: DsxCommand) -> Result<()> {
     let address = match &command {
         DsxCommand::Pair { address, .. }
         | DsxCommand::Info { address }
-        | DsxCommand::Download { address, .. } => address.clone(),
+        | DsxCommand::Download { address, .. }
+        | DsxCommand::Settings { address, .. }
+        | DsxCommand::Clock { address }
+        | DsxCommand::Set { address, .. }
+        | DsxCommand::Restore { address, .. } => address.clone(),
     };
 
     let adapter = ble::get_adapter().await?;
@@ -478,6 +571,39 @@ async fn cmd_dsx(command: DsxCommand) -> Result<()> {
             last,
             ..
         } => dsx::cmd_download(&peripheral, &name, output, save_raw, since, last).await,
+        DsxCommand::Settings { save, .. } => dsx::cmd_settings(&peripheral, &name, save).await,
+        DsxCommand::Clock { .. } => dsx::cmd_clock(&peripheral, &name).await,
+        DsxCommand::Set {
+            mode,
+            gf,
+            end_pressure,
+            sound,
+            dry_run,
+            ..
+        } => {
+            use dsx::settings::{Change, MODE_CC, MODE_OC, MODE_SIDEMOUNT};
+            let mut changes = Vec::new();
+            if let Some(mode) = mode {
+                changes.push(Change::DiveMode(match mode {
+                    DsxMode::Oc => MODE_OC,
+                    DsxMode::Sm => MODE_SIDEMOUNT,
+                    DsxMode::Cc => MODE_CC,
+                }));
+            }
+            if let Some((low, high)) = gf {
+                changes.push(Change::GradientFactors { low, high });
+            }
+            if let Some(bar) = end_pressure {
+                changes.push(Change::EndPressure(bar));
+            }
+            if let Some(sound) = sound {
+                changes.push(Change::Sound(matches!(sound, OnOff::On)));
+            }
+            dsx::cmd_set(&peripheral, &name, changes, dry_run).await
+        }
+        DsxCommand::Restore { file, dry_run, .. } => {
+            dsx::cmd_restore(&peripheral, &name, file, dry_run).await
+        }
     }
 }
 

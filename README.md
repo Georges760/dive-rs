@@ -61,6 +61,19 @@ dive-rs dsx info
 
 Re-running a download is incremental — only new dives are fetched. With `-n N`, on either computer, it stops after the N most recent dives, new or already downloaded, instead of reading every header. The date given to `--since` is remembered for that DSX. Each DSX numbers its dives on its own, so a DSX dive is known by its number and the serial number of the DSX: a second or replacement DSX downloads into the same file.
 
+### DSX settings
+
+```bash
+dive-rs dsx settings                          # dive mode, GF, stops, alarms, transmitters, gases
+dive-rs dsx settings --save dsx.json          # also keep a copy
+dive-rs dsx clock                             # set its clock to this computer's
+dive-rs dsx set --gf 70/85 --dry-run          # show what would change
+dive-rs dsx set --mode sm --gf 70/85          # change settings
+dive-rs dsx restore dsx.json                  # put a copy back
+```
+
+`dsx set` changes the dive mode (`oc`, `sm`, `cc`), the gradient factors (with the Tech conservatism), the end pressure alarm of open circuit and sidemount (`--end-pressure`, in bar) and the sound of the alarms. It saves the settings as they were to `~/.config/dive-rs/` before writing, and reads back what it wrote. These are the settings seen changing when DiverLog+ writes them; the others are only shown. The DSX is a dive computer: check its settings on the device after changing them.
+
 ### Two computers, one dive
 
 All dives go to `dives.json`. A dive already there from another computer, at the same time and about the same depth, becomes one entry whichever computer is downloaded first:

@@ -3,6 +3,7 @@
 
 pub mod parser;
 pub mod protocol;
+pub mod settings;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,6 +17,8 @@ use crate::merge;
 use crate::types::{DiveData, DiveLog};
 
 use parser::{FlashMap, LogbookEntry};
+use protocol::SettingsBlock;
+use settings::{Change, SavedSettings, Settings};
 
 /// Where the access code handed out at pairing is kept, one file per device.
 fn access_code_path(device_name: &str) -> Result<PathBuf> {
@@ -224,6 +227,211 @@ pub async fn cmd_info(peripheral: &Peripheral, name: &str) -> Result<()> {
 
     conn.disconnect().await.ok();
     result
+}
+
+/// Read the three blocks of settings.
+async fn read_settings(conn: &mut BleConnection) -> Result<Settings> {
+    Ok(Settings {
+        user: protocol::read_settings(conn, SettingsBlock::User).await?,
+        scuba: protocol::read_settings(conn, SettingsBlock::Scuba).await?,
+        gases: protocol::read_settings(conn, SettingsBlock::Gases).await?,
+    })
+}
+
+fn save_settings(path: &Path, saved: &SavedSettings) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(saved)? + "\n")
+        .with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Show the settings, and save them if asked.
+pub async fn cmd_settings(
+    peripheral: &Peripheral,
+    name: &str,
+    save: Option<PathBuf>,
+) -> Result<()> {
+    let (mut conn, id) = open(peripheral, name).await?;
+    let result = async {
+        let serial = parser::serial_number(&protocol::read_hw_cal(&mut conn).await?);
+        let settings = read_settings(&mut conn).await?;
+        println!("Settings of {name}, firmware {}:", id.firmware);
+        for line in settings.describe() {
+            println!("  {line}");
+        }
+        if let Some(path) = save {
+            save_settings(
+                &path,
+                &SavedSettings::new(&settings, name, serial, id.firmware),
+            )?;
+            println!("Saved to {}", path.display());
+        }
+        Ok(())
+    }
+    .await;
+    conn.disconnect().await.ok();
+    result
+}
+
+/// Set the clock of the DSX to the local time of this computer.
+pub async fn cmd_clock(peripheral: &Peripheral, name: &str) -> Result<()> {
+    let (mut conn, _) = open(peripheral, name).await?;
+    let now = chrono::Local::now().naive_local();
+    let result = protocol::set_clock(&mut conn, now).await;
+    conn.disconnect().await.ok();
+    result?;
+    println!("Clock set to {}", now.format("%Y-%m-%d %H:%M:%S"));
+    Ok(())
+}
+
+/// Change some settings: show what changes, save the settings as they were,
+/// write the blocks that change and read them back.
+pub async fn cmd_set(
+    peripheral: &Peripheral,
+    name: &str,
+    changes: Vec<Change>,
+    dry_run: bool,
+) -> Result<()> {
+    if changes.is_empty() {
+        bail!("Nothing to set: give --mode, --gf, --end-pressure or --sound");
+    }
+    let (mut conn, id) = open(peripheral, name).await?;
+    let result = async {
+        let serial = parser::serial_number(&protocol::read_hw_cal(&mut conn).await?);
+        let current = read_settings(&mut conn).await?;
+        let mut wanted = current.clone();
+        for change in changes {
+            wanted = wanted.with(change)?;
+        }
+        apply(
+            &mut conn,
+            name,
+            serial,
+            id.firmware,
+            &current,
+            &wanted,
+            dry_run,
+        )
+        .await
+    }
+    .await;
+    conn.disconnect().await.ok();
+    result
+}
+
+/// Put back settings saved before, on the same DSX.
+pub async fn cmd_restore(
+    peripheral: &Peripheral,
+    name: &str,
+    file: PathBuf,
+    dry_run: bool,
+) -> Result<()> {
+    let text = std::fs::read_to_string(&file)
+        .with_context(|| format!("Failed to read {}", file.display()))?;
+    let saved: SavedSettings = serde_json::from_str(&text)
+        .with_context(|| format!("Failed to parse {}", file.display()))?;
+    let wanted = saved.settings()?;
+
+    let (mut conn, id) = open(peripheral, name).await?;
+    let result = async {
+        let serial = parser::serial_number(&protocol::read_hw_cal(&mut conn).await?);
+        if saved.serial.is_some() && serial.is_some() && saved.serial != serial {
+            bail!(
+                "{} holds the settings of {}, not of this DSX ({name})",
+                file.display(),
+                saved.device
+            );
+        }
+        println!("Settings of {} saved on {}", saved.device, saved.saved);
+        let current = read_settings(&mut conn).await?;
+        apply(
+            &mut conn,
+            name,
+            serial,
+            id.firmware,
+            &current,
+            &wanted,
+            dry_run,
+        )
+        .await
+    }
+    .await;
+    conn.disconnect().await.ok();
+    result
+}
+
+async fn apply(
+    conn: &mut BleConnection,
+    name: &str,
+    serial: Option<u32>,
+    firmware: u32,
+    current: &Settings,
+    wanted: &Settings,
+    dry_run: bool,
+) -> Result<()> {
+    let blocks = wanted.changed_blocks(current);
+    if blocks.is_empty() {
+        println!("Nothing to change.");
+        return Ok(());
+    }
+    let (before, after) = (current.describe(), wanted.describe());
+    for (old, new) in before.iter().zip(&after) {
+        if old != new {
+            let (label, old_value) = old.split_once(':').unwrap_or((old, ""));
+            let new_value = new.split_once(':').map_or(new.as_str(), |(_, value)| value);
+            println!("  {label}: {} -> {}", old_value.trim(), new_value.trim());
+        }
+    }
+    if before.iter().zip(&after).all(|(old, new)| old == new) {
+        let names: Vec<&str> = blocks.iter().map(|block| block.name()).collect();
+        println!(
+            "  (settings not shown above change in the {} block)",
+            names.join(", ")
+        );
+    }
+    if dry_run {
+        println!("Dry run: nothing written.");
+        return Ok(());
+    }
+
+    let backup = device_file(
+        name,
+        &format!(
+            "settings-{}.json",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ),
+    )?;
+    save_settings(
+        &backup,
+        &SavedSettings::new(current, name, serial, firmware),
+    )?;
+    println!("Settings before the change saved to {}", backup.display());
+
+    for &block in &blocks {
+        protocol::write_settings(conn, block, wanted.block(block))
+            .await
+            .with_context(|| {
+                format!(
+                    "Writing the {} settings failed; to put back the settings of before: \
+                     dive-rs dsx restore {}",
+                    block.name(),
+                    backup.display()
+                )
+            })?;
+    }
+    for &block in &blocks {
+        if protocol::read_settings(conn, block).await? != wanted.block(block) {
+            bail!(
+                "The {} settings read back differ from what was written; to put back the \
+                 settings of before: dive-rs dsx restore {}",
+                block.name(),
+                backup.display()
+            );
+        }
+    }
+    println!("Written and read back.");
+    Ok(())
 }
 
 /// Addresses of the logbook entries, newest first. Equal pointers mean an
