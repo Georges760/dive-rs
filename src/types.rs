@@ -215,6 +215,10 @@ pub struct DiveLog {
     /// Number the Apeks DSX gives the dive, if it logged it
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub dsx_number: Option<u32>,
+    /// Serial number of that DSX: each DSX numbers its dives on its own.
+    /// Files from before do not have it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub dsx_serial: Option<u32>,
     #[serde(with = "datetime_format")]
     pub datetime: NaiveDateTime,
     /// When the computer closed the dive, surface timeout included

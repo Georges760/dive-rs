@@ -1,10 +1,9 @@
 //! Apeks DSX support. Experimental: written from libdivecomputer and
-//! DiverLog+, tried on one device so far.
+//! DiverLog+, tried on two devices so far.
 
 pub mod parser;
 pub mod protocol;
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -197,7 +196,10 @@ pub async fn cmd_info(peripheral: &Peripheral, name: &str) -> Result<()> {
             None => println!("  Serial:     unknown"),
         }
         println!("  ID:         {}", crate::protocol::hex_dump(&id.raw));
-        println!("  Dives:      {}", map.logbook_entries()?.len());
+        println!(
+            "  Dives:      {}",
+            logbook_entries(&mut conn, &map).await?.len()
+        );
         println!(
             "  Logbook:    0x{:08X} .. 0x{:08X}",
             map.logbook_first, map.logbook_last
@@ -212,6 +214,30 @@ pub async fn cmd_info(peripheral: &Peripheral, name: &str) -> Result<()> {
 
     conn.disconnect().await.ok();
     result
+}
+
+/// Addresses of the logbook entries, newest first. Equal pointers mean an
+/// empty logbook or a full one: the newest entry tells which.
+async fn logbook_entries(conn: &mut BleConnection, map: &FlashMap) -> Result<Vec<u32>> {
+    let entries = map.logbook_entries()?;
+    if map.logbook_first == map.logbook_last {
+        if let Some(&newest) = entries.first() {
+            let entry = protocol::read_flash(conn, newest, parser::LOGBOOK_ENTRY).await?;
+            if LogbookEntry::parse(&entry)?.is_none() {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Whether `dives` already hold dive `number` of the DSX with this serial
+/// number. A dive saved without a serial number matches on its number alone.
+fn already_downloaded(dives: &[DiveLog], serial: Option<u32>, number: u32) -> bool {
+    dives.iter().any(|dive| {
+        dive.dsx_number == Some(number)
+            && (dive.dsx_serial.is_none() || serial.is_none() || dive.dsx_serial == serial)
+    })
 }
 
 /// Download the dives that are not yet in `output`.
@@ -247,11 +273,6 @@ pub async fn cmd_download(
         );
         existing_dives = data.dives;
     }
-    let existing: HashSet<u32> = existing_dives
-        .iter()
-        .filter_map(|dive| dive.dsx_number)
-        .collect();
-
     let (mut conn, id) = open(peripheral, name).await?;
     eprintln!("Connected to Apeks DSX, firmware {}", id.firmware);
 
@@ -269,7 +290,8 @@ pub async fn cmd_download(
             std::fs::write(raw_dir.join("flash_map.bin"), &flash_map)?;
         }
 
-        let mut entries = FlashMap::parse(&flash_map)?.logbook_entries()?;
+        let serial = parser::serial_number(&hw_cal);
+        let mut entries = logbook_entries(&mut conn, &FlashMap::parse(&flash_map)?).await?;
         eprintln!("Found {} logbook entr(ies)", entries.len());
         // Newest first: --last keeps to the most recent ones
         if let Some(last) = last.filter(|&last| (last as usize) < entries.len()) {
@@ -296,7 +318,7 @@ pub async fn cmd_download(
                 continue;
             }
 
-            if existing.contains(&entry.number) {
+            if already_downloaded(&existing_dives, serial, entry.number) {
                 skipped += 1;
                 continue;
             }
@@ -327,7 +349,8 @@ pub async fn cmd_download(
             }
 
             match parser::parse_dive(&entry, &profile) {
-                Ok(dive) => {
+                Ok(mut dive) => {
+                    dive.dsx_serial = serial;
                     eprintln!(
                         "\r  Dive #{}: {} | {:.1}m | {}s | {} samples",
                         entry.number,
@@ -383,6 +406,32 @@ pub async fn cmd_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn logged(serial: Option<u32>, number: u32) -> DiveLog {
+        DiveLog {
+            dsx_number: Some(number),
+            dsx_serial: serial,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_dive_is_known_by_its_dsx_and_its_number() {
+        let dives = [logged(Some(3475), 20), logged(Some(3475), 21)];
+        assert!(already_downloaded(&dives, Some(3475), 20));
+        assert!(!already_downloaded(&dives, Some(3475), 22));
+        // Another DSX counts from 1 on its own
+        assert!(!already_downloaded(&dives, Some(4315), 20));
+        // A DSX whose serial number could not be read
+        assert!(already_downloaded(&dives, None, 21));
+    }
+
+    #[test]
+    fn a_dive_saved_without_serial_matches_on_its_number() {
+        let dives = [logged(None, 20)];
+        assert!(already_downloaded(&dives, Some(4315), 20));
+        assert!(!already_downloaded(&dives, Some(4315), 1));
+    }
 
     #[test]
     fn since_date_is_remembered() {

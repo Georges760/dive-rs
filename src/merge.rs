@@ -84,7 +84,10 @@ fn merge(existing: DiveLog, incoming: DiveLog) -> DiveLog {
     };
 
     base.sirius_number = base.sirius_number.or(other.sirius_number);
-    base.dsx_number = base.dsx_number.or(other.dsx_number);
+    if base.dsx_number.is_none() {
+        base.dsx_number = other.dsx_number;
+        base.dsx_serial = other.dsx_serial;
+    }
     base.ignored |= other.ignored;
     base.sidemount |= other.sidemount;
 
@@ -354,6 +357,7 @@ mod tests {
     fn dsx() -> DiveLog {
         DiveLog {
             dsx_number: Some(20),
+            dsx_serial: Some(3475),
             datetime: at(9, 42),
             duration_seconds: 1780,
             max_depth_m: 21.2,
@@ -380,6 +384,7 @@ mod tests {
 
     fn check_merged(dive: &DiveLog) {
         assert_eq!((dive.sirius_number, dive.dsx_number), (Some(146), Some(20)));
+        assert_eq!(dive.dsx_serial, Some(3475));
         // The finer profile, with the tank of the other computer on it
         assert_eq!(dive.samples.len(), 900);
         assert_eq!(dive.samples[1].time_s, 2);
@@ -496,6 +501,21 @@ mod tests {
         assert_eq!(
             (samples[700].deco_time_min, samples[700].deco_stop_m),
             (Some(3), Some(3))
+        );
+    }
+
+    #[test]
+    fn the_dsx_number_keeps_its_serial_number() {
+        // A DSX log coarser than the Sirius one: the Sirius entry is kept
+        // and takes the DSX number, with the DSX it belongs to
+        let mut coarse = dsx();
+        coarse.samples.retain(|sample| sample.time_s % 10 == 0);
+        let mut dives = vec![sirius()];
+        assert_eq!(add_dives(&mut dives, vec![coarse]), 1);
+        assert_eq!(dives[0].samples.len(), 360);
+        assert_eq!(
+            (dives[0].dsx_number, dives[0].dsx_serial),
+            (Some(20), Some(3475))
         );
     }
 

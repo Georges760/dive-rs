@@ -138,7 +138,10 @@ pub fn mode_short(dive: &DiveLog) -> String {
 /// The numbers the dive has on each computer, to find it there.
 pub fn computer_numbers(dive: &DiveLog) -> Vec<String> {
     let sirius = dive.sirius_number.map(|number| format!("Sirius #{number}"));
-    let dsx = dive.dsx_number.map(|number| format!("DSX #{number}"));
+    let dsx = dive.dsx_number.map(|number| match dive.dsx_serial {
+        Some(serial) => format!("DSX {serial:06} #{number}"),
+        None => format!("DSX #{number}"),
+    });
     sirius.into_iter().chain(dsx).collect()
 }
 
@@ -669,6 +672,18 @@ pub fn stats_summary(stats: &Stats) -> [String; 3] {
 mod tests {
     use super::*;
     use crate::types::GradientFactors;
+
+    #[test]
+    fn the_dsx_number_names_its_dsx_when_known() {
+        let mut dive = DiveLog {
+            sirius_number: Some(152),
+            dsx_number: Some(24),
+            ..Default::default()
+        };
+        assert_eq!(computer_numbers(&dive), ["Sirius #152", "DSX #24"]);
+        dive.dsx_serial = Some(3475);
+        assert_eq!(computer_numbers(&dive), ["Sirius #152", "DSX 003475 #24"]);
+    }
 
     #[test]
     fn only_the_gradient_factors_in_use_show() {
