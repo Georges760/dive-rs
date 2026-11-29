@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use btleplug::api::Peripheral as _;
 use btleplug::platform::Peripheral;
 use chrono::NaiveDate;
 
@@ -121,11 +122,25 @@ async fn connect(peripheral: &Peripheral) -> Result<BleConnection> {
     };
     let conn = match attempt().await {
         Ok(conn) => conn,
-        // Right after another session, the DSX may not take a connection yet
+        // Right after another session, the DSX may not take a connection
+        // yet. BlueZ may also stop waiting while it goes on connecting:
+        // give it time to get there (calling it off makes BlueZ drop the
+        // device), then try again, which keeps a connection made meanwhile.
         Err(e) => {
             eprintln!("{e:#}, trying again...");
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            attempt().await?
+            for _ in 0..20 {
+                if peripheral.is_connected().await.unwrap_or(false) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            match attempt().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    peripheral.disconnect().await.ok();
+                    return Err(e);
+                }
+            }
         }
     };
     // DiverLog+ waits about this long after enabling notifications
