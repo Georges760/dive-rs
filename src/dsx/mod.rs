@@ -65,7 +65,16 @@ fn save_access_code(path: &Path, code: &[u8; 16]) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let text: String = code.iter().map(|byte| format!("{byte:02x}")).collect();
-    std::fs::write(path, text + "\n").with_context(|| format!("Failed to write {}", path.display()))
+    // Whoever has the code can read and change the DSX: for this user only
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    std::io::Write::write_all(&mut file, (text + "\n").as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 /// Read the date stored for a device, if there is one.
@@ -649,6 +658,23 @@ mod tests {
         let dives = [logged(None, 20)];
         assert!(already_downloaded(&dives, Some(4315), 20));
         assert!(!already_downloaded(&dives, Some(4315), 1));
+    }
+
+    #[test]
+    fn the_access_code_is_kept_for_its_owner_only() {
+        let dir = std::env::temp_dir().join(format!("dive-rs-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dsx-GA000001.key");
+        let code = [0xA5u8; 16];
+        save_access_code(&path, &code).unwrap();
+        assert_eq!(load_access_code(&path).unwrap(), Some(code));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
