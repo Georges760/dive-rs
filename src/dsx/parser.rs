@@ -28,6 +28,18 @@ const PSI: f64 = 0.068_947_572_9;
 const MODE_CC: u8 = 0;
 const MODE_OC: u8 = 1;
 const MODE_SIDEMOUNT: u8 = 2;
+const MODE_SIDEMOUNT_GAUGE: u8 = 3;
+const MODE_GAUGE: u8 = 4;
+
+/// The mode a dive was made in. A dive that ends in a deco violation turns
+/// the DSX to gauge mode for a day, and its logbook entry then says gauge;
+/// its samples keep the mode it was dived in (low nibble of the first one).
+fn dived_mode(logbook: u8, first_sample: Option<u8>) -> u8 {
+    match (logbook, first_sample.map(|byte| byte & 0x0F)) {
+        (MODE_SIDEMOUNT_GAUGE | MODE_GAUGE, Some(mode)) if mode <= MODE_SIDEMOUNT => mode,
+        _ => logbook,
+    }
+}
 
 fn read_u16_le(data: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([data[offset], data[offset + 1]])
@@ -237,13 +249,14 @@ impl LogbookEntry {
 ///
 /// Header:
 ///   36: sample interval (seconds)
+///   0x70, 0x71: gradient factors low, high
 ///   0x89 + mode * 16: O2 % of gases 1-6
 ///   0xB9 + mode * 16: He % of gases 1-6
 /// Footer:
 ///   8: dive time (u16 LE, seconds)
 ///   10: max depth (u16 LE, 1/10 ft)
 /// Sample:
-///   0: gas / tank number in the high nibble
+///   0: gas / tank number in the high nibble, dive mode in the low one
 ///   2: depth (u16 LE, 1/10 ft)
 ///   10: temperature (u16 LE, 1/10 F)
 ///   14: tank pressure (u16 LE, psi)
@@ -266,12 +279,14 @@ pub fn parse_dive(entry: &LogbookEntry, profile: &[u8]) -> Result<DiveLog> {
         })
         .collect();
 
+    let mode = dived_mode(entry.mode, slots.first().map(|sample| sample[0]));
+
     // The header lists every gas set on the computer, the samples tell which
     // were breathed. Gauge modes have no gas table.
     let mut gas_mixes = Vec::new();
     let mut gas_numbers = Vec::new();
-    if entry.mode <= MODE_SIDEMOUNT {
-        let table = entry.mode as usize * 16;
+    if mode <= MODE_SIDEMOUNT {
+        let table = mode as usize * 16;
         for number in 1..=6u8 {
             if !slots.iter().any(|sample| sample[0] >> 4 == number) {
                 continue;
@@ -285,7 +300,7 @@ pub fn parse_dive(entry: &LogbookEntry, profile: &[u8]) -> Result<DiveLog> {
         }
     }
 
-    let dive_mode = match entry.mode {
+    let dive_mode = match mode {
         MODE_CC => DiveMode::Ccr,
         MODE_OC | MODE_SIDEMOUNT => {
             if gas_mixes.iter().all(|gas| gas.o2 == 21 && gas.he == 0) {
@@ -295,6 +310,17 @@ pub fn parse_dive(entry: &LogbookEntry, profile: &[u8]) -> Result<DiveLog> {
             }
         }
         _ => DiveMode::Gauge,
+    };
+    let sidemount = mode == MODE_SIDEMOUNT || mode == MODE_SIDEMOUNT_GAUGE;
+    // The deco of gauge modes is not shown, nor its gradient factors
+    let (gf_low, gf_high) = (profile[0x70], profile[0x71]);
+    let gradient_factors = if mode <= MODE_SIDEMOUNT && gf_low > 0 && gf_high > 0 {
+        vec![GradientFactors {
+            low: gf_low,
+            high: gf_high,
+        }]
+    } else {
+        Vec::new()
     };
 
     let interval = (profile[36] as u32).max(1);
@@ -346,6 +372,8 @@ pub fn parse_dive(entry: &LogbookEntry, profile: &[u8]) -> Result<DiveLog> {
         duration_seconds,
         max_depth_m,
         dive_mode,
+        sidemount,
+        gradient_factors,
         gas_mixes,
         samples,
         ..Default::default()
@@ -530,5 +558,51 @@ mod tests {
         let o2: Vec<u8> = dive.gas_mixes.iter().map(|gas| gas.o2).collect();
         assert_eq!(o2, [21, 50]);
         assert_eq!((dive.samples[0].gas, dive.samples[1].gas), (0, 1));
+    }
+
+    /// A dive on air with two samples, `mode` in the logbook entry and
+    /// `sample_mode` in the samples, GF 70/80 set.
+    fn dive_in(mode: u8, sample_mode: u8) -> DiveLog {
+        let mut raw = logbook_entry(PROFILE_BEGIN, PROFILE_BEGIN + 400);
+        raw[45] = mode;
+        let entry = LogbookEntry::parse(&raw).unwrap().unwrap();
+        let mut profile = vec![0u8; HEADER_SIZE + 2 * SAMPLE_SIZE + FOOTER_SIZE];
+        profile[0x70] = 70;
+        profile[0x71] = 80;
+        for table in 0..3 {
+            profile[0x89 + table * 16] = 21;
+        }
+        for slot in 0..2 {
+            profile[HEADER_SIZE + slot * SAMPLE_SIZE] = 0x10 | sample_mode;
+        }
+        parse_dive(&entry, &profile).unwrap()
+    }
+
+    #[test]
+    fn a_dive_in_violation_keeps_the_mode_it_was_dived_in() {
+        // The logbook says gauge, the samples say sidemount
+        let dive = dive_in(MODE_GAUGE, MODE_SIDEMOUNT);
+        assert!(matches!(dive.dive_mode, DiveMode::Air));
+        assert!(dive.sidemount);
+        assert_eq!(dive.gas_mixes.len(), 1);
+        assert_eq!(
+            dive.gradient_factors,
+            [GradientFactors { low: 70, high: 80 }]
+        );
+
+        // A real gauge dive
+        let dive = dive_in(MODE_GAUGE, MODE_GAUGE);
+        assert!(matches!(dive.dive_mode, DiveMode::Gauge));
+        assert!(!dive.sidemount && dive.gas_mixes.is_empty());
+        assert!(dive.gradient_factors.is_empty());
+        assert!(dive_in(MODE_SIDEMOUNT_GAUGE, MODE_SIDEMOUNT_GAUGE).sidemount);
+    }
+
+    #[test]
+    fn open_circuit_is_not_sidemount() {
+        let dive = dive_in(MODE_OC, MODE_OC);
+        assert!(matches!(dive.dive_mode, DiveMode::Air));
+        assert!(!dive.sidemount);
+        assert!(dive_in(MODE_SIDEMOUNT, MODE_SIDEMOUNT).sidemount);
     }
 }

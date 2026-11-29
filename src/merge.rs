@@ -125,7 +125,7 @@ fn merge(existing: DiveLog, incoming: DiveLog) -> DiveLog {
             })*
         };
     }
-    if_empty!(gradient_factors, tissue_n2_mbar, tissue_he_mbar, dips);
+    if_empty!(tissue_n2_mbar, tissue_he_mbar, dips);
     for alarm in &other.alarms {
         if !base.alarms.contains(alarm) {
             base.alarms.push(alarm.clone());
@@ -146,6 +146,10 @@ fn merge(existing: DiveLog, incoming: DiveLog) -> DiveLog {
     // gradient factors wins, as they go with its stops.
     let deco_from_other =
         has_deco(&other) && (!has_deco(&base) || (has_gf(&other) && !has_gf(&base)));
+    // The settings that deco was worked out with go with it
+    if base.gradient_factors.is_empty() || (deco_from_other && !other.gradient_factors.is_empty()) {
+        base.gradient_factors = other.gradient_factors.clone();
+    }
 
     fill_samples(
         &mut base.samples,
@@ -424,7 +428,12 @@ mod tests {
             }
             sample.surface_gf_pct = Some(50.0);
         }
+        sirius.gradient_factors = vec![
+            GradientFactors { low: 70, high: 80 },
+            GradientFactors { low: 95, high: 95 },
+        ];
         let mut dsx = dsx();
+        dsx.gradient_factors = vec![GradientFactors { low: 70, high: 85 }];
         for sample in &mut dsx.samples {
             if sample.time_s < 800 {
                 sample.ndl_min = Some(20);
@@ -466,6 +475,11 @@ mod tests {
             assert_eq!(deco(&samples[700]), (None, Some(3), Some(3), Some(50.0)));
             // After the end of the Sirius log, no deco left
             assert_eq!(deco(samples.last().unwrap()), (None, None, None, None));
+            // and the gradient factors are the ones that deco was worked out with
+            assert_eq!(
+                dives[0].gradient_factors[0],
+                GradientFactors { low: 70, high: 80 }
+            );
         }
     }
 
