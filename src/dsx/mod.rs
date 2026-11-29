@@ -100,12 +100,22 @@ fn parse_passcode(text: &str) -> Result<[u8; 6]> {
 }
 
 async fn connect(peripheral: &Peripheral) -> Result<BleConnection> {
-    let conn = ble::connect(
-        peripheral,
-        Some(protocol::WRITE_UUID),
-        Some(protocol::NOTIFY_UUID),
-    )
-    .await?;
+    let attempt = || {
+        ble::connect(
+            peripheral,
+            Some(protocol::WRITE_UUID),
+            Some(protocol::NOTIFY_UUID),
+        )
+    };
+    let conn = match attempt().await {
+        Ok(conn) => conn,
+        // Right after another session, the DSX may not take a connection yet
+        Err(e) => {
+            eprintln!("{e:#}, trying again...");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            attempt().await?
+        }
+    };
     // DiverLog+ waits about this long after enabling notifications
     tokio::time::sleep(Duration::from_millis(800)).await;
     Ok(conn)
