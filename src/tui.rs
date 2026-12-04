@@ -2,18 +2,19 @@ use std::cell::Cell as StateCell;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use blit::{
-    AnimationOptions, Atom, AtomCx, Constraints, Id, Input, Key, PhysicalRect, Sides, Size, Sizing,
-    Tween,
-};
-use blit_tui::atom::{Border, TitlePosition};
+use blit::input::{Input, Key};
+use blit::{state, Constraints, PhysicalRect, Scope, Sides, Size, Widget};
 use blit_tui::cell::{Cell, CellStyle};
 use blit_tui::color::Color;
-use blit_tui::layout::{flex, Justify};
-use blit_tui::text::{Span, TextAttributes, TextOptions, TextOverflow, TextWrap};
-use blit_tui::widget::{Block, ScrollState, Text, Title, UniformList};
-use blit_tui::{interact, BoundsClip, TuiContext, Ui};
+use blit_tui::layout::{Justify, Sizing};
+use blit_tui::text::{
+    RichText, Span, SpanStyle, Text, TextAttributes, TextOptions, TextOverflow, TextWrap,
+};
+use blit_tui::widgets::block::{Block, Border, Title, TitlePosition};
+use blit_tui::widgets::scroll::{Scroll, ScrollState};
+use blit_tui::{interact, TuiContext, Ui};
 
+use crate::flow;
 use crate::stats::{stats, Period, Stats};
 use crate::types::{DiveLog, DiveMode};
 use crate::viewer::{
@@ -48,13 +49,29 @@ impl App {
     }
 
     /// Apply one input event. Returns true when the user asked to quit.
-    fn handle_input(&mut self, input: Input<i32>) -> bool {
+    fn handle_input(&mut self, input: &Input<i32>) -> bool {
+        match input {
+            // Letters typed in a burst come in one event: each counts
+            Input::Text(text) => text
+                .chars()
+                .any(|letter| self.handle_key(Key::Character(letter))),
+            // A letter with ctrl or alt held does nothing
+            Input::Key(key) if key.pressed && !matches!(key.key, Key::Character(_)) => {
+                self.handle_key(key.key)
+            }
+            _ => false,
+        }
+    }
+
+    /// Apply one key, a letter typed or one of the other keys. Returns
+    /// true when the user asked to quit.
+    fn handle_key(&mut self, key: Key) -> bool {
         // On the statistics page the list is out of sight and of reach
         if self.stats.is_some() {
-            match input {
-                Input::Text('q') => return true,
-                Input::Text('s') => self.stats = None,
-                Input::Key(key) if key.pressed && key.key == Key::Escape => self.stats = None,
+            match key {
+                Key::Character('q') => return true,
+                Key::Character('s') => self.stats = None,
+                Key::Escape => self.stats = None,
                 _ => {}
             }
             return false;
@@ -64,24 +81,21 @@ impl App {
         let last = logbook.last_row();
         let previous = (logbook.selected, logbook.listed.len());
 
-        match input {
-            Input::Text('q') => return true,
-            Input::Text('s') => self.stats = Some(stats(&logbook.dives)),
-            Input::Text('i') => logbook.toggle_ignored(),
-            Input::Text('a') => logbook.toggle_show_ignored(),
-            Input::Text('d') => self.show_depth = !self.show_depth,
-            Input::Text('t') => self.show_temp = !self.show_temp,
-            Input::Text('p') => self.show_pressure = !self.show_pressure,
-            Input::Text('j') => logbook.selected = (logbook.selected + 1).min(last),
-            Input::Text('k') => logbook.selected = logbook.selected.saturating_sub(1),
-            Input::Key(key) if key.pressed => match key.key {
-                Key::Escape => return true,
-                Key::ArrowDown => logbook.selected = (logbook.selected + 1).min(last),
-                Key::ArrowUp => logbook.selected = logbook.selected.saturating_sub(1),
-                Key::Home => logbook.selected = 0,
-                Key::End => logbook.selected = last,
-                _ => {}
-            },
+        match key {
+            Key::Character('q') => return true,
+            Key::Character('s') => self.stats = Some(stats(&logbook.dives)),
+            Key::Character('i') => logbook.toggle_ignored(),
+            Key::Character('a') => logbook.toggle_show_ignored(),
+            Key::Character('d') => self.show_depth = !self.show_depth,
+            Key::Character('t') => self.show_temp = !self.show_temp,
+            Key::Character('p') => self.show_pressure = !self.show_pressure,
+            Key::Character('j') => logbook.selected = (logbook.selected + 1).min(last),
+            Key::Character('k') => logbook.selected = logbook.selected.saturating_sub(1),
+            Key::Escape => return true,
+            Key::ArrowDown => logbook.selected = (logbook.selected + 1).min(last),
+            Key::ArrowUp => logbook.selected = logbook.selected.saturating_sub(1),
+            Key::Home => logbook.selected = 0,
+            Key::End => logbook.selected = last,
             _ => {}
         }
 
@@ -96,18 +110,15 @@ impl App {
         let row = self.logbook.selected as i32;
         let visible = self.scroll.viewport_extent;
         if row < self.scroll.offset {
-            self.scroll
-                .scroll_to(row, Tween::default(), AnimationOptions::new());
+            self.scroll.scroll_to(row);
         } else if visible > 0 && row + 1 > self.scroll.offset + visible {
-            self.scroll
-                .scroll_to(row + 1 - visible, Tween::default(), AnimationOptions::new());
+            self.scroll.scroll_to(row + 1 - visible);
         }
     }
 
     fn render(&mut self, mut ui: Ui<'_>) {
-        let input = ui.input();
-        if self.handle_input(input) {
-            ui.context_mut().quit();
+        if self.handle_input(ui.input()) {
+            ui.context_mut().quit = true;
             return;
         }
 
@@ -116,16 +127,16 @@ impl App {
             return;
         }
 
-        let mut root = ui.layout(flex::row());
+        let mut root = ui.layout(flow::row());
         root.child()
             .item(
-                flex::item()
-                    .width(Sizing::Percent(0.3))
+                flow::item()
+                    .width(Sizing::percent(0.3))
                     .height(Sizing::grow()),
             )
             .build(|ui: Ui<'_>| self.render_dive_list(ui));
         root.child()
-            .item(flex::item().grow())
+            .item(flow::item().grow())
             .build(|ui: Ui<'_>| self.render_detail_panel(ui));
     }
 
@@ -137,7 +148,7 @@ impl App {
             (false, count) => format!(" i ignore  a show {count} ignored "),
         };
 
-        let mut panel = ui.layout(flex::column().padding(Sides::all(1)));
+        let mut panel = ui.layout(flow::column()).pad(Sides::all(1));
         panel.insert(
             panel_block(" Dive Log ").title(
                 Title::new(&hint)
@@ -149,19 +160,16 @@ impl App {
         let selected = logbook.selected;
         let numbers = &logbook.numbers;
         let mut clicked = None;
-        panel.child().item(flex::item().grow()).build(
-            UniformList::new(
-                &mut self.scroll,
-                logbook
-                    .listed
-                    .iter()
-                    .map(|&dive| (dive, &logbook.dives[dive]))
-                    .enumerate(),
-            )
-            .id(|_, _, (_, (dive, _)): &(usize, (usize, &DiveLog))| Id::new(("dive", *dive)))
-            .clip(BoundsClip)
-            .build_scrollbar(
-                |mut ui: Ui<'_>, (index, (dive_index, dive))| {
+        Scroll::new(&mut self.scroll)
+            .inertia_friction(6.0)
+            .begin(panel.child().item(flow::item().grow()))
+            .content(|ui| {
+                let mut rows = ui.layout(flow::column());
+                for (index, &dive_index) in logbook.listed.iter().enumerate() {
+                    let dive = &logbook.dives[dive_index];
+                    let mut ui = rows
+                        .child_in(Scope::ROOT, Name::Dive(dive_index))
+                        .item(flow::item().width(Sizing::grow()).height(Sizing::fixed(1)));
                     if ui.interact(interact::press()).clicked {
                         clicked = Some(index);
                     }
@@ -186,14 +194,22 @@ impl App {
                         ui.insert(Text::new(&format!("{number}{rest}")).color(Color::DARK_GRAY));
                     } else {
                         // The colour of the number alone tells the kind of dive
-                        ui.insert(Text::rich(&[
-                            Span::new(&number).color(number_color(&dive.dive_mode)),
-                            Span::new(&rest),
+                        ui.insert(rich(&[
+                            (&number, colored(number_color(&dive.dive_mode))),
+                            (&rest, SpanStyle::new()),
                         ]));
                     }
+                }
+            })
+            .scrollbar(
+                |ui| {
+                    // One column wide, beside the rows
+                    ui.constrain(Constraints {
+                        min: Size::new(1, 0),
+                        max: Size::new(1, i32::MAX),
+                    });
                 },
-                |_: Ui<'_>| {},
-                |mut ui: Ui<'_>, active| {
+                |mut ui, active| {
                     let thumb = if active {
                         Color::CYAN
                     } else {
@@ -201,14 +217,13 @@ impl App {
                     };
                     ui.insert(Block::new().background(thumb));
                 },
-            ),
-        );
+            );
 
         // Under the list, over as many lines as it takes
         if let Some(error) = &logbook.error {
             panel
                 .child()
-                .item(flex::item().width(Sizing::grow()).height(Sizing::fit()))
+                .item(flow::item().width(Sizing::grow()).height(Sizing::fit()))
                 .insert(
                     Text::new(error)
                         .color(Color::RED)
@@ -223,7 +238,7 @@ impl App {
 
     fn render_detail_panel(&self, ui: Ui<'_>) {
         let Some(index) = self.logbook.current() else {
-            let mut panel = ui.layout(flex::column().padding(Sides::all(1)));
+            let mut panel = ui.layout(flow::column()).pad(Sides::all(1));
             panel.insert(panel_block(" Dive Details "));
             panel
                 .child()
@@ -232,14 +247,14 @@ impl App {
         };
         let dive = &self.logbook.dives[index];
 
-        let mut column = ui.layout(flex::column());
+        let mut column = ui.layout(flow::column());
         column
             .child()
-            .item(flex::item().width(Sizing::grow()).height(Sizing::fit()))
+            .item(flow::item().width(Sizing::grow()).height(Sizing::fit()))
             .build(|ui: Ui<'_>| render_dive_info(ui, dive, self.logbook.numbers[index]));
         column
             .child()
-            .item(flex::item().grow())
+            .item(flow::item().grow())
             .build(|ui: Ui<'_>| self.render_profile(ui, index, dive));
     }
 
@@ -250,7 +265,7 @@ impl App {
             return;
         }
 
-        let mut panel = ui.layout(flex::column().padding(Sides::all(1)));
+        let mut panel = ui.layout(flow::column()).pad(Sides::all(1));
         panel.insert(
             panel_block(" Depth Profile ").title(
                 Title::new(" d depth  t temp  p pressure  s stats  q quit ")
@@ -269,10 +284,10 @@ impl App {
         // Pressing or dragging on the chart picks the sample under the pointer.
         // Done before the legend row is built so its readout is not a frame late.
         // The area is only known if asked for on every frame
-        let chart_id = Id::new("depth chart");
-        let area = panel.area(chart_id);
-        let pressed = panel.interact_widget(chart_id, interact::press()).active;
-        let dragged = panel.interact_widget(chart_id, interact::drag()).active;
+        let chart_id = panel.resolve(Scope::ROOT, Name::Chart);
+        let area = panel.node(chart_id).area();
+        let pressed = panel.node(chart_id).interact(interact::press()).active;
+        let dragged = panel.node(chart_id).interact(interact::drag()).active;
         if pressed || dragged {
             if let (Some(area), Some(pointer)) = (area, panel.mouse_position()) {
                 let plot_x = (area.x + LineChart::GUTTER as i32) as f32;
@@ -344,10 +359,10 @@ impl App {
             legend.push((" ━ Depth".to_string(), Color::CYAN));
         }
 
-        let spans: Vec<Span<'_>> = legend
+        let spans: Vec<(&str, SpanStyle)> = legend
             .iter()
             .rev()
-            .map(|(label, color)| Span::new(label).color(*color))
+            .map(|(label, color)| (label.as_str(), colored(*color)))
             .collect();
         let readout: Vec<(String, Color)> = match picked {
             // Time into the dive, then the time of day
@@ -362,11 +377,11 @@ impl App {
             )],
         };
         // Two spaces first, to stay clear of the legend
-        let readout_spans: Vec<Span<'_>> = std::iter::once(Span::new("  "))
+        let readout_spans: Vec<(&str, SpanStyle)> = std::iter::once(("  ", SpanStyle::new()))
             .chain(
                 readout
                     .iter()
-                    .map(|(text, color)| Span::new(text).color(*color)),
+                    .map(|(text, color)| (text.as_str(), colored(*color))),
             )
             .collect();
         let one_line = TextOptions::new()
@@ -376,13 +391,13 @@ impl App {
         {
             let mut top = panel
                 .child()
-                .layout(flex::row().justify(Justify::SpaceBetween));
+                .layout(flow::row().justify(Justify::SpaceBetween));
             // The legend gives way when the two do not fit: the readout is
             // what the click asked for
             top.child()
-                .item(flex::item().width(Sizing::grow()).height(Sizing::fixed(1)))
-                .insert(Text::rich(&spans).options(one_line));
-            top.child().insert(Text::rich(&readout_spans));
+                .item(flow::item().width(Sizing::grow()).height(Sizing::fixed(1)))
+                .insert(rich(&spans).options(one_line));
+            top.child().insert(rich(&readout_spans));
         }
 
         // Two more rows for what the newer logs hold at each sample. Kept
@@ -394,24 +409,23 @@ impl App {
             if !alarms.is_empty() && signals.len() > 1 {
                 signals.push_str("  ");
             }
-            let row = || flex::item().width(Sizing::grow()).height(Sizing::fixed(1));
+            let row = || flow::item().width(Sizing::grow()).height(Sizing::fixed(1));
             panel
                 .child()
                 .item(row())
                 .insert(Text::new(&state).options(one_line));
             panel.child().item(row()).insert(
-                Text::rich(&[
-                    Span::new(&signals),
-                    Span::new(&alarms).color(Color::MAGENTA),
+                rich(&[
+                    (&signals, SpanStyle::new()),
+                    (&alarms, colored(Color::MAGENTA)),
                 ])
                 .options(one_line),
             );
         }
 
         panel
-            .child()
-            .item(flex::item().grow())
-            .id(chart_id)
+            .child_in(Scope::ROOT, Name::Chart)
+            .item(flow::item().grow())
             .insert(LineChart {
                 series,
                 x_max: profile.time_bound,
@@ -450,6 +464,67 @@ fn panel_block(title: &str) -> Block<'_> {
         .title(Title::new(title))
 }
 
+/// The widgets named in the root scope: the chart, whose area and pointer
+/// are read before it is built, and the rows of the list, which keep what
+/// the mouse does to them when the list changes.
+#[derive(Clone, Copy)]
+enum Name {
+    Chart,
+    /// Row of the dive at this index among the dives
+    Dive(usize),
+}
+
+impl blit::Key for Name {
+    fn value(self) -> u64 {
+        match self {
+            Name::Chart => u64::MAX,
+            Name::Dive(index) => index as u64,
+        }
+    }
+}
+
+fn colored(color: Color) -> SpanStyle {
+    SpanStyle::new().color(color)
+}
+
+/// Text in pieces, each in its own style.
+fn rich(pieces: &[(&str, SpanStyle)]) -> Pieces {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    for &(piece, style) in pieces.iter().filter(|(piece, _)| !piece.is_empty()) {
+        let start = text.len();
+        text.push_str(piece);
+        spans.push(Span::new(start..text.len()).style(style));
+    }
+    Pieces {
+        text,
+        spans,
+        options: TextOptions::new(),
+    }
+}
+
+/// [`RichText`] holding its text, to be built from pieces.
+struct Pieces {
+    text: String,
+    spans: Vec<Span>,
+    options: TextOptions,
+}
+
+impl Pieces {
+    fn options(mut self, options: TextOptions) -> Self {
+        self.options = options;
+        self
+    }
+}
+
+impl Widget<TuiContext, state::Insert> for Pieces {
+    type Response = ();
+
+    fn build(self, mut ui: Ui<'_, state::Insert>) {
+        ui.insert(RichText::new(&self.text, &self.spans).options(self.options));
+    }
+}
+
 /// `number` is that of the dive in the logbook.
 fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) {
     let fields = dive_fields(dive).map(|fields| {
@@ -459,7 +534,7 @@ fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) {
             .collect::<Vec<_>>()
     });
 
-    let mut panel = ui.layout(flex::column().padding(Sides::all(1)));
+    let mut panel = ui.layout(flow::column()).pad(Sides::all(1));
     panel.insert(panel_block(" Dive Details "));
 
     // Title line
@@ -478,22 +553,26 @@ fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) {
     } else {
         format!("    ({} dips)", dive.dips.len())
     };
-    panel.child().insert(Text::rich(&[
-        Span::new(&number)
-            .color(Color::CYAN)
-            .attributes(TextAttributes::BOLD),
-        Span::new(&mode).color(Color::YELLOW),
-        Span::new(&count),
-        Span::new(&on_computers).color(Color::DARK_GRAY),
-        Span::new(if dive.ignored { "    ignored" } else { "" }).color(Color::MAGENTA),
+    panel.child().insert(rich(&[
+        (
+            &number,
+            colored(Color::CYAN).attributes(TextAttributes::BOLD),
+        ),
+        (&mode, colored(Color::YELLOW)),
+        (&count, SpanStyle::new()),
+        (&on_computers, colored(Color::DARK_GRAY)),
+        (
+            if dive.ignored { "    ignored" } else { "" },
+            colored(Color::MAGENTA),
+        ),
     ]));
 
     // Two columns of fields, each taking half of the width
-    let fit = || flex::item().width(Sizing::grow()).height(Sizing::fit());
+    let fit = || flow::item().width(Sizing::grow()).height(Sizing::fit());
     {
-        let mut columns = panel.child().item(fit()).layout(flex::row());
+        let mut columns = panel.child().item(fit()).layout(flow::row());
         for lines in &fields {
-            let mut column = columns.child().item(fit()).layout(flex::column());
+            let mut column = columns.child().item(fit()).layout(flow::column());
             for line in lines {
                 column.child().insert(Text::new(line));
             }
@@ -503,7 +582,7 @@ fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) {
     // The alarms take the full width, and as many lines as they need
     if !dive.alarms.is_empty() {
         let alarms = alarm_text(&dive.alarms);
-        let mut row = panel.child().item(fit()).layout(flex::row());
+        let mut row = panel.child().item(fit()).layout(flow::row());
         row.child().insert(Text::new(" Alarms:    "));
         row.child().item(fit()).insert(
             Text::new(&alarms)
@@ -545,7 +624,7 @@ fn tissue_bars(pressures: &[f64]) -> String {
 
 /// Freedive sessions have no depth samples: list the dips instead of a chart.
 fn render_dips_table(ui: Ui<'_>, dive: &DiveLog) {
-    let mut panel = ui.layout(flex::column().padding(Sides::all(1)));
+    let mut panel = ui.layout(flow::column()).pad(Sides::all(1));
     panel.insert(panel_block(" Dips "));
 
     panel.child().insert(
@@ -584,15 +663,16 @@ fn country_color(stats: &Stats, country: usize) -> Color {
 /// The whole logbook in figures: totals, dives per year and per month of
 /// the year with a colour per country, air consumption month after month.
 fn render_stats(ui: Ui<'_>, stats: &Stats) {
-    let fit = || flex::item().width(Sizing::grow()).height(Sizing::fit());
-    let mut page = ui.layout(flex::column());
+    let fit = || flow::item().width(Sizing::grow()).height(Sizing::fit());
+    let mut page = ui.layout(flow::column());
 
     // Totals, records and the colours of the countries
     {
         let mut panel = page
             .child()
             .item(fit())
-            .layout(flex::column().padding(Sides::all(1)));
+            .layout(flow::column())
+            .pad(Sides::all(1));
         panel.insert(
             panel_block(" Statistics ").title(
                 Title::new(" s dive log  q quit ")
@@ -614,11 +694,11 @@ fn render_stats(ui: Ui<'_>, stats: &Stats) {
                 (format!(" ■ {name} {dives} "), country_color(stats, index))
             })
             .collect();
-        let spans: Vec<Span<'_>> = legend
+        let spans: Vec<(&str, SpanStyle)> = legend
             .iter()
-            .map(|(text, color)| Span::new(text).color(*color))
+            .map(|(text, color)| (text.as_str(), colored(*color)))
             .collect();
-        panel.child().insert(Text::rich(&spans));
+        panel.child().insert(rich(&spans));
     }
 
     // A bar cut in stretches, one per country
@@ -631,7 +711,7 @@ fn render_stats(ui: Ui<'_>, stats: &Stats) {
             .collect()
     };
     let chart = |ui: Ui<'_>, title: &str, rows: Vec<BarRow>| {
-        let mut panel = ui.layout(flex::column().padding(Sides::all(1)));
+        let mut panel = ui.layout(flow::column()).pad(Sides::all(1));
         panel.insert(panel_block(title));
         panel.child().item(fit()).insert(BarChart { rows });
     };
@@ -655,7 +735,7 @@ fn render_stats(ui: Ui<'_>, stats: &Stats) {
         .item(fit())
         .build(|ui: Ui<'_>| chart(ui, " Per year ", years));
 
-    let mut columns = page.child().item(fit()).layout(flex::row());
+    let mut columns = page.child().item(fit()).layout(flow::row());
     let months = stats
         .months
         .iter()
@@ -703,18 +783,25 @@ struct BarRow {
     text: String,
 }
 
-/// Horizontal bars on one scale, a row each. blit has no such atom.
+/// Horizontal bars on one scale, a row each. blit's bar chart stands its
+/// bars up, in one colour.
 struct BarChart {
     rows: Vec<BarRow>,
 }
 
-impl Atom<TuiContext> for BarChart {
-    fn measure(&self, _: &mut AtomCx<'_, TuiContext>, constraints: Constraints<i32>) -> Size<i32> {
-        constraints.constrain(Size::new(0, self.rows.len() as i32))
-    }
+impl Widget<TuiContext, state::Insert> for BarChart {
+    type Response = ();
 
-    fn paint(&self, cx: &mut AtomCx<'_, TuiContext>, area: PhysicalRect) {
-        let mut cells = cx.context_mut().cells(area);
+    fn build(self, mut ui: Ui<'_, state::Insert>) {
+        let rows = self.rows.len() as i32;
+        ui.measure(move |_, constraints| constraints.constrain(Size::new(0, rows)));
+        ui.paint(move |cx, area| self.paint(cx.context_mut(), area));
+    }
+}
+
+impl BarChart {
+    fn paint(&self, context: &mut TuiContext, area: PhysicalRect) {
+        let mut cells = context.renderer.cells(area);
         let width = |text: &String| text.chars().count();
         // A blank on each side of the labels
         let labels = self
@@ -776,7 +863,7 @@ struct Series {
     color: Color,
 }
 
-/// Braille line chart with the surface at the top. blit has no chart atom.
+/// Braille line chart with the surface at the top. blit has no line chart.
 struct LineChart {
     series: Vec<Series>,
     x_max: f32,
@@ -785,18 +872,21 @@ struct LineChart {
     cursor: Option<f32>,
 }
 
+impl Widget<TuiContext, state::Insert> for LineChart {
+    type Response = ();
+
+    fn build(self, mut ui: Ui<'_, state::Insert>) {
+        ui.measure(|_, constraints| constraints.constrain(Size::ZERO));
+        ui.paint(move |cx, area| self.paint(cx.context_mut(), area));
+    }
+}
+
 impl LineChart {
     /// Columns kept on the left for the depth labels and the axis.
     const GUTTER: usize = 5;
-}
 
-impl Atom<TuiContext> for LineChart {
-    fn measure(&self, _: &mut AtomCx<'_, TuiContext>, constraints: Constraints<i32>) -> Size<i32> {
-        constraints.constrain(Size::ZERO)
-    }
-
-    fn paint(&self, cx: &mut AtomCx<'_, TuiContext>, area: PhysicalRect) {
-        let mut cells = cx.context_mut().cells(area);
+    fn paint(&self, context: &mut TuiContext, area: PhysicalRect) {
+        let mut cells = context.renderer.cells(area);
         if cells.columns() <= Self::GUTTER + 2 || cells.rows() <= 3 {
             return;
         }
@@ -902,7 +992,8 @@ impl Atom<TuiContext> for LineChart {
 mod tests {
     use std::time::Duration;
 
-    use blit::{Frame, FrameInfo, KeyInput, Modifiers, MouseButton, Point};
+    use blit::input::{KeyInput, Modifiers, MouseButton};
+    use blit::{FrameInfo, Point, Tree};
     use blit_tui::{RendererConfig, TuiRenderer};
 
     use super::*;
@@ -910,7 +1001,7 @@ mod tests {
 
     /// Render the viewer off-screen and return what the terminal would show.
     fn screen(app: &mut App, columns: u16, rows: u16) -> String {
-        render(app, columns, rows).renderer().plain_text()
+        render(app, columns, rows).renderer.plain_text()
     }
 
     /// Render the viewer off-screen.
@@ -922,19 +1013,31 @@ mod tests {
     fn render_after(app: &mut App, columns: u16, rows: u16, inputs: &[Input<i32>]) -> TuiContext {
         let renderer = TuiRenderer::new(RendererConfig::new().columns(columns).rows(rows));
         let mut context = TuiContext::new(renderer);
-        let mut frame: Frame<TuiContext> = Frame::default();
+        let mut tree: Tree<TuiContext> = Tree::default();
         let info = FrameInfo::new(Size::new(columns as i32, rows as i32));
         // Twice first: the list and the chart place themselves from the frame before
         let inputs = [Input::None, Input::None].iter().chain(inputs);
-        for (pass, &input) in inputs.enumerate() {
+        for (pass, input) in inputs.enumerate() {
             let now = Duration::from_millis(pass as u64 * 10);
-            frame.build(&mut context, info, now, input, |ui: Ui<'_>| app.render(ui));
-            frame.layout(&mut context);
+            context.store.clear();
+            tree.build(&mut context, info, now, input.clone(), |ui: Ui<'_>| {
+                app.render(ui)
+            });
+            tree.layout(&mut context);
         }
-        context.begin_paint();
-        frame.paint(&mut context);
-        context.finish_paint();
+        context.renderer.begin_frame();
+        tree.paint(
+            &mut context,
+            |context, area, _| context.renderer.push_clip(area),
+            |context| context.renderer.pop_clip(),
+        );
+        context.renderer.end_frame();
         context
+    }
+
+    /// Letters typed, in one event as when they come in a burst.
+    fn typed(letters: &str) -> Input<i32> {
+        Input::Text(letters.into())
     }
 
     fn sample(time_s: u32, depth_m: f64) -> Sample {
@@ -1170,7 +1273,7 @@ mod tests {
             .collect();
         let mut app = App::new(PathBuf::new(), dives);
         let text = |app: &mut App, inputs: &[Input<i32>]| {
-            render_after(app, 120, 20, inputs).renderer().plain_text()
+            render_after(app, 120, 20, inputs).renderer.plain_text()
         };
 
         // The list scrolls to keep the selected dive in sight
@@ -1188,6 +1291,33 @@ mod tests {
     }
 
     #[test]
+    fn letters_typed_together_each_count() {
+        let mut app = App::new(PathBuf::new(), three_dives());
+        // Two rows down, then the depth curve hidden
+        assert!(!app.handle_input(&typed("jjd")));
+        assert_eq!(app.logbook.selected, 2);
+        assert!(!app.show_depth);
+        // A q among them quits
+        assert!(app.handle_input(&typed("kq")));
+    }
+
+    #[test]
+    fn a_narrow_terminal_squeezes_the_panels() {
+        // The details want more than 60 columns: they are cut, and the
+        // panels keep their borders
+        let text = screen(&mut App::new(PathBuf::new(), vec![full_dive()]), 60, 20);
+        for line in text.lines() {
+            assert_eq!(line.chars().count(), 60, "{line:?}");
+            assert!(
+                matches!(line.chars().last(), Some('│' | '┐' | '┘')),
+                "{line:?}"
+            );
+        }
+        // Each column of fields gets half of the room
+        row_of(&text, "│ Date:      2025-08- Gas:       21% O2  │");
+    }
+
+    #[test]
     fn pressing_or_dragging_on_the_chart_picks_a_sample() {
         let mut app = App::new(PathBuf::new(), vec![plain_dive()]);
         let shown = screen(&mut app, 120, 36);
@@ -1196,7 +1326,7 @@ mod tests {
         let line = shown.lines().nth(y).unwrap();
         let x = line[..line.find(" 0m│").unwrap()].chars().count() + 4;
         let text = |app: &mut App, inputs: &[Input<i32>]| {
-            render_after(app, 120, 36, inputs).renderer().plain_text()
+            render_after(app, 120, 36, inputs).renderer.plain_text()
         };
 
         row_of(&text(&mut app, &[press(x, y)]), "00:00 (16:03:00)");
@@ -1221,7 +1351,7 @@ mod tests {
         row_of(&hidden, "i ignore  a show 1 ignored");
 
         // Listed again, the ignored dive sits between them without a number
-        app.handle_input(Input::Text('a'));
+        app.handle_input(&typed("a"));
         let all = screen(&mut app, 120, 36);
         assert_eq!(row_of(&all, " #2 "), row_of(&all, " #1 ") - 2);
         row_of(&all, "i ignore  a hide ignored");
@@ -1229,7 +1359,7 @@ mod tests {
         row_of(&all, "Dive #2  Air");
 
         // The ignored dive says so when it is the one shown
-        app.handle_input(Input::Text('j'));
+        app.handle_input(&typed("j"));
         row_of(
             &screen(&mut app, 120, 36),
             "Dive  Air    (3 samples)    Sirius #2    ignored",
@@ -1250,7 +1380,7 @@ mod tests {
         let mut app = App::new(path.clone(), three_dives());
 
         // The list starts on the most recent dive: ignore it
-        app.handle_input(Input::Text('i'));
+        app.handle_input(&typed("i"));
         // The file keeps its order and every dive, the ignored one marked
         assert_eq!(read(&path), [(1, false), (2, false), (3, true)]);
         let text = screen(&mut app, 120, 36);
@@ -1259,9 +1389,9 @@ mod tests {
         row_of(&text, "Dive #2");
 
         // Listed again, the dive can be taken back
-        app.handle_input(Input::Text('a'));
-        app.handle_input(Input::Text('k'));
-        app.handle_input(Input::Text('i'));
+        app.handle_input(&typed("a"));
+        app.handle_input(&typed("k"));
+        app.handle_input(&typed("i"));
         assert_eq!(read(&path), [(1, false), (2, false), (3, false)]);
 
         std::fs::remove_file(&path).unwrap();
@@ -1272,7 +1402,7 @@ mod tests {
         let path = PathBuf::from("/nonexistent/dives.json");
         let mut app = App::new(path, three_dives());
 
-        app.handle_input(Input::Text('i'));
+        app.handle_input(&typed("i"));
         assert!(!app.logbook.dives[2].ignored);
         let text = screen(&mut app, 120, 36);
         row_of(&text, "#3 ");
@@ -1290,8 +1420,8 @@ mod tests {
         let mut app = App::new(PathBuf::new(), dives);
 
         // Moving about an empty list does nothing
-        app.handle_input(Input::Text('j'));
-        app.handle_input(Input::Text('i'));
+        app.handle_input(&typed("j"));
+        app.handle_input(&typed("i"));
         row_of(
             &screen(&mut app, 120, 36),
             "Every dive is ignored: press a to list them",
@@ -1360,7 +1490,7 @@ mod tests {
 
         // What goes to the terminal, escape sequences included
         let context = render(&mut app, 140, 36);
-        let output = String::from_utf8_lossy(context.renderer().output());
+        let output = String::from_utf8_lossy(context.renderer.output());
 
         // Cyan for the freedive session, yellow for a scuba dive, and the
         // default colour back for the rest of the row
@@ -1387,7 +1517,7 @@ mod tests {
         });
         let mut app = App::new(PathBuf::new(), dives);
 
-        app.handle_input(Input::Text('s'));
+        app.handle_input(&typed("s"));
         let text = screen(&mut app, 120, 36);
         row_of(
             &text,
@@ -1412,16 +1542,16 @@ mod tests {
 
         // The colours of the countries, in the bar of 2025: Malta then France
         let context = render(&mut app, 120, 36);
-        let output = String::from_utf8_lossy(context.renderer().output());
+        let output = String::from_utf8_lossy(context.renderer.output());
         let bar = output.split("2025\x1b[39m ").nth(1).unwrap();
         assert!(bar.starts_with("\x1b[33m█"));
         assert!(bar.find("\x1b[36m█").unwrap() < bar.find("3 dives").unwrap());
 
         // The same key leads back to the log
-        assert!(!app.handle_input(Input::Text('s')));
+        assert!(!app.handle_input(&typed("s")));
         row_of(&screen(&mut app, 120, 36), "Dive Log");
         // and q quits from the statistics too
-        app.handle_input(Input::Text('s'));
-        assert!(app.handle_input(Input::Text('q')));
+        app.handle_input(&typed("s"));
+        assert!(app.handle_input(&typed("q")));
     }
 }

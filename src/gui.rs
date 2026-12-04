@@ -4,22 +4,26 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
+use blit::input::{Input, Key};
 use blit::{
-    AnimationOptions, Atom, AtomCx, Constraints, Id, Input, Key, LogicalRect, Sides, Size, Tween,
+    state, Constraints, FrameStore, FrameStoreMut, HasFrameStore, LogicalRect, Paint, Scope, Sides,
+    Size, Ui, Widget,
 };
-use blit_desktop::{cpu, Application, Config, DesktopContext, EventLoopProxy, Root, Session, Ui};
-use blit_gui::atom::Rectangle;
+use blit_desktop::{cpu, Application, Config, DesktopContext, EventLoopProxy, Session, TaskScope};
 use blit_gui::color::Color;
-use blit_gui::display_list::{Mesh, MeshVertex, Rectangle as DrawRectangle};
+use blit_gui::mesh::{FrameMesh, Mesh, MeshVertex};
+use blit_gui::rectangle::{FrameRectangle, Rectangle};
 use blit_gui::style::{Border, BorderRadius};
 use blit_gui::text::{
-    FontId, HorizontalAlign, Span, SpanStyle, TextOptions, TextOverflow, TextRequest, TextRun,
-    TextStyle, TextWrap, VerticalAlign,
+    FontId, FrameText, HorizontalAlign, LineHeight, RichText, Span, SpanStyle, Text, TextOptions,
+    TextOverflow, TextRun, TextStyle, TextSystem, TextWrap, VerticalAlign,
 };
-use blit_gui::{BoundsClip, Family, TextConfig};
-use blit_gui_widgets::layout::{flex, Align, Justify, Sizing};
-use blit_gui_widgets::{interact, RichText, ScrollArea, ScrollState, Text, UniformList};
+use blit_text_parley::parley::FontFamilyName;
+use blit_widget::interact;
+use blit_widget::layout::{Align, Justify, Sizing};
+use blit_widget::scroll::{Scroll, ScrollState};
 
+use crate::flow;
 use crate::stats::{stats, Period, Stats};
 use crate::types::{DiveLog, DiveMode};
 use crate::viewer::{
@@ -88,8 +92,6 @@ thread_local! {
     /// The logbook of the window about to open: the desktop runner makes
     /// the application itself, with nothing of ours.
     static OPENING: RefCell<Option<Logbook>> = const { RefCell::new(None) };
-    /// Set when the user asks to quit; the runner has no way to stop.
-    static QUIT: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn run(input: PathBuf) -> Result<()> {
@@ -99,25 +101,126 @@ pub fn run(input: PathBuf) -> Result<()> {
     };
     OPENING.set(Some(logbook));
 
+    let graphics = cpu::Backend::new(text_system(), cpu::Config::default());
     let mut session = Session::<App>::new(Config {
         title: format!("dive-rs  {}", input.display()),
         width: 1400,
         height: 900,
-        text_config: TextConfig::new().font(FontId::default(), FONTS.map(Family::named)),
-        text: blit_text_parley::Backend::new(),
-        graphics: Box::new(cpu::Backend::new(cpu::Config::default())),
+        context: Window(DesktopContext::new(graphics)),
     })
     .map_err(|error| anyhow!("Could not open a window: {error}"))?;
 
-    while !QUIT.get() {
-        let open = session
-            .pump(None)
-            .map_err(|error| anyhow!("The window failed: {error}"))?;
-        if !open {
-            break;
+    // Until the window closes, or the user quits
+    while session
+        .pump(None)
+        .map_err(|error| anyhow!("The window failed: {error}"))?
+    {}
+    Ok(())
+}
+
+/// Text laid out in the first of [`FONTS`] installed.
+fn text_system() -> blit_text_parley::Backend {
+    blit_text_parley::Backend::default().font(FontId::default(), FONTS.map(FontFamilyName::named))
+}
+
+/// What the window asks of the context it is built in: text, the shapes
+/// it paints, the settings of blit's widgets, and a way to close. On
+/// screen it is [`Window`], the tests paint off-screen. Neither paints
+/// what would not show, see [`shows`].
+trait Gui:
+    blit_gui::Context
+    + blit_widget::Context
+    + Paint<FrameRectangle>
+    + Paint<FrameText>
+    + Paint<FrameMesh>
+{
+    fn quit(&mut self);
+}
+
+/// Whether something painted in `area` would show. With no width, a
+/// rectangle would still cover a line of pixels.
+fn shows(area: LogicalRect) -> bool {
+    area.width > 0.0 && area.height > 0.0
+}
+
+/// The context of the desktop window, which paints only what shows.
+struct Window(DesktopContext<cpu::Backend>);
+
+impl blit::Context for Window {
+    type Scalar = f32;
+}
+
+impl HasFrameStore for Window {
+    fn store(&self) -> &FrameStore {
+        self.0.store()
+    }
+
+    fn store_mut(&mut self) -> FrameStoreMut<'_> {
+        self.0.store_mut()
+    }
+}
+
+impl blit_gui::Context for Window {
+    fn text(&mut self) -> &mut dyn TextSystem {
+        self.0.text()
+    }
+}
+
+impl blit_widget::Context for Window {
+    const SLOP: f32 = <DesktopContext<cpu::Backend> as blit_widget::Context>::SLOP;
+    const MOUSE_SLOP: f32 = <DesktopContext<cpu::Backend> as blit_widget::Context>::MOUSE_SLOP;
+}
+
+impl<T> Paint<T> for Window
+where
+    DesktopContext<cpu::Backend>: Paint<T>,
+{
+    fn paint(&mut self, area: LogicalRect, command: &T) {
+        if shows(area) {
+            self.0.paint(area, command);
         }
     }
-    Ok(())
+}
+
+impl AsMut<DesktopContext<cpu::Backend>> for Window {
+    fn as_mut(&mut self) -> &mut DesktopContext<cpu::Backend> {
+        &mut self.0
+    }
+}
+
+impl Gui for Window {
+    fn quit(&mut self) {
+        self.0.quit = true;
+    }
+}
+
+/// The widgets named in the root scope, to find them again: the chart,
+/// whose area and pointer are read before it is built, the rows of the
+/// list, the buttons and the links of the positions.
+#[derive(Clone, Copy)]
+enum Name {
+    Chart,
+    /// Row of the dive at this index among the dives
+    Dive(usize),
+    /// Button that does what this key does
+    Button(char),
+    /// Link of the position where the dive starts, or ends
+    Position {
+        start: bool,
+    },
+}
+
+impl blit::Key for Name {
+    fn value(self) -> u64 {
+        // The kind in the high half, the rest in the low half
+        let (kind, rest) = match self {
+            Name::Chart => (0, 0),
+            Name::Dive(index) => (1, index as u64),
+            Name::Button(key) => (2, key as u64),
+            Name::Position { start } => (3, start as u64),
+        };
+        (kind << 32) | rest
+    }
 }
 
 /// What a click in the window asks for.
@@ -132,8 +235,8 @@ enum Choice {
 
 struct App {
     logbook: Logbook,
-    scroll: ScrollState,
-    stats_scroll: ScrollState,
+    scroll: ScrollState<f32>,
+    stats_scroll: ScrollState<f32>,
     show_depth: bool,
     show_temp: bool,
     show_pressure: bool,
@@ -149,8 +252,10 @@ struct App {
 
 impl Application for App {
     type Input = ();
+    type Graphics = cpu::Backend;
+    type Context = Window;
 
-    fn new(_: EventLoopProxy<()>, _: Root<Self>, _: &mut DesktopContext) -> Self {
+    fn new(_: EventLoopProxy<()>, _: TaskScope<Self>, _: &mut Self::Context) -> Self {
         let logbook = OPENING
             .take()
             .expect("the logbook is read before the window opens");
@@ -159,8 +264,8 @@ impl Application for App {
 
     fn input(&mut self, _: ()) {}
 
-    fn render(&mut self, ui: Ui<'_>) {
-        App::render(self, ui);
+    fn build(&mut self, ui: Ui<'_, Self::Context>) {
+        self.render(ui);
     }
 }
 
@@ -182,12 +287,28 @@ impl App {
 
     /// Apply one input event, the same keys as in the terminal. Returns
     /// true when the user asked to quit.
-    fn handle_input(&mut self, input: Input<f32>) -> bool {
+    fn handle_input(&mut self, input: &Input<f32>) -> bool {
+        match input {
+            // Letters typed in a burst come in one event: each counts
+            Input::Text(text) => text
+                .chars()
+                .any(|letter| self.handle_key(Key::Character(letter))),
+            // A letter also comes as a key, besides its text: once is enough
+            Input::Key(key) if key.pressed && !matches!(key.key, Key::Character(_)) => {
+                self.handle_key(key.key)
+            }
+            _ => false,
+        }
+    }
+
+    /// Apply one key, a letter typed or one of the other keys. Returns
+    /// true when the user asked to quit.
+    fn handle_key(&mut self, key: Key) -> bool {
         if self.stats.is_some() {
-            match input {
-                Input::Text('q') => return true,
-                Input::Text('s') => self.stats = None,
-                Input::Key(key) if key.pressed && key.key == Key::Escape => self.stats = None,
+            match key {
+                Key::Character('q') => return true,
+                Key::Character('s') => self.stats = None,
+                Key::Escape => self.stats = None,
                 _ => {}
             }
             return false;
@@ -197,26 +318,23 @@ impl App {
         let last = logbook.last_row();
         let previous = (logbook.selected, logbook.listed.len());
 
-        match input {
-            Input::Text('q') => return true,
-            Input::Text('s') => self.stats = Some(stats(&logbook.dives)),
-            Input::Text('i') => logbook.toggle_ignored(),
-            Input::Text('a') => logbook.toggle_show_ignored(),
-            Input::Text('d') => self.show_depth = !self.show_depth,
-            Input::Text('t') => self.show_temp = !self.show_temp,
-            Input::Text('p') => self.show_pressure = !self.show_pressure,
+        match key {
+            Key::Character('q') => return true,
+            Key::Character('s') => self.stats = Some(stats(&logbook.dives)),
+            Key::Character('i') => logbook.toggle_ignored(),
+            Key::Character('a') => logbook.toggle_show_ignored(),
+            Key::Character('d') => self.show_depth = !self.show_depth,
+            Key::Character('t') => self.show_temp = !self.show_temp,
+            Key::Character('p') => self.show_pressure = !self.show_pressure,
             // c for ceiling: d is the depth
-            Input::Text('c') => self.show_deco = !self.show_deco,
-            Input::Text('j') => logbook.selected = (logbook.selected + 1).min(last),
-            Input::Text('k') => logbook.selected = logbook.selected.saturating_sub(1),
-            Input::Key(key) if key.pressed => match key.key {
-                Key::Escape => return true,
-                Key::ArrowDown => logbook.selected = (logbook.selected + 1).min(last),
-                Key::ArrowUp => logbook.selected = logbook.selected.saturating_sub(1),
-                Key::Home => logbook.selected = 0,
-                Key::End => logbook.selected = last,
-                _ => {}
-            },
+            Key::Character('c') => self.show_deco = !self.show_deco,
+            Key::Character('j') => logbook.selected = (logbook.selected + 1).min(last),
+            Key::Character('k') => logbook.selected = logbook.selected.saturating_sub(1),
+            Key::Escape => return true,
+            Key::ArrowDown => logbook.selected = (logbook.selected + 1).min(last),
+            Key::ArrowUp => logbook.selected = logbook.selected.saturating_sub(1),
+            Key::Home => logbook.selected = 0,
+            Key::End => logbook.selected = last,
             _ => {}
         }
 
@@ -237,30 +355,29 @@ impl App {
         } else {
             return;
         };
-        self.scroll
-            .scroll_to(offset, Tween::default(), AnimationOptions::new());
+        self.scroll.scroll_to(offset);
     }
 
-    fn render(&mut self, ui: Ui<'_>) {
+    fn render<C: Gui>(&mut self, mut ui: Ui<'_, C>) {
         if self.handle_input(ui.input()) {
-            QUIT.set(true);
+            ui.context_mut().quit();
             return;
         }
 
-        let mut root = ui.layout(flex::row().padding(Sides::all(12.0)).gap(12.0));
+        let mut root = ui.layout(flow::row().gap(12.0)).pad(Sides::all(12.0));
         root.insert(Rectangle::new().background(colors::BACKGROUND));
         let list = root
             .child()
             .item(
-                flex::item()
+                flow::item()
                     .width(Sizing::fixed(420.0))
                     .height(Sizing::grow()),
             )
-            .build(|ui: Ui<'_>| self.render_dive_list(ui));
+            .build(|ui: Ui<'_, C>| self.render_dive_list(ui));
         let main = root
             .child()
-            .item(flex::item().grow())
-            .build(|ui: Ui<'_>| match &self.stats {
+            .item(flow::item().grow())
+            .build(|ui: Ui<'_, C>| match &self.stats {
                 Some(stats) => {
                     render_stats(ui, stats, &mut self.stats_scroll);
                     None
@@ -272,7 +389,7 @@ impl App {
         // it on the frame asked for here
         match list.or(main) {
             Some(Choice::Key(key)) => {
-                self.handle_input(Input::Text(key));
+                self.handle_key(Key::Character(key));
             }
             Some(Choice::Row(row)) => self.logbook.selected = row,
             Some(Choice::Open(url)) => (self.open_url)(&url),
@@ -281,18 +398,18 @@ impl App {
         root.request_frame();
     }
 
-    fn render_dive_list(&mut self, ui: Ui<'_>) -> Option<Choice> {
+    fn render_dive_list<C: Gui>(&mut self, ui: Ui<'_, C>) -> Option<Choice> {
         let logbook = &mut self.logbook;
         let mut choice = None;
 
-        let mut panel = ui.layout(flex::column().padding(Sides::all(14.0)).gap(10.0));
+        let mut panel = ui.layout(flow::column().gap(10.0)).pad(Sides::all(14.0));
         panel.insert(card());
         {
             let mut header = panel
                 .child()
-                .item(flex::item().width(Sizing::grow()))
+                .item(flow::item().width(Sizing::grow()))
                 .layout(
-                    flex::row()
+                    flow::row()
                         .align(Align::Center)
                         .justify(Justify::SpaceBetween),
                 );
@@ -305,7 +422,7 @@ impl App {
             );
         }
         {
-            let mut buttons = panel.child().layout(flex::row().gap(8.0));
+            let mut buttons = panel.child().layout(flow::row().gap(8.0));
             let ignored = logbook.ignored();
             if ignored > 0 {
                 let label = match logbook.show_ignored {
@@ -326,105 +443,86 @@ impl App {
         let selected = logbook.selected;
         let numbers = &logbook.numbers;
         let mut clicked = None;
-        panel
-            .child()
-            .item(flex::item().width(Sizing::grow()).height(Sizing::grow()))
-            .build(
-                UniformList::new(
-                    &mut self.scroll,
-                    logbook
-                        .listed
-                        .iter()
-                        .map(|&dive| (dive, &logbook.dives[dive]))
-                        .enumerate(),
-                )
-                .item_extent(ROW)
-                .id(|_, _, (_, (dive, _)): &(usize, (usize, &DiveLog))| Id::new(("dive", *dive)))
-                .clip(BoundsClip)
-                .scrollbar_thickness(6.0)
-                .minimum_thumb_extent(24.0)
-                .build_scrollbar(
-                    |ui: Ui<'_>, (index, (dive_index, dive))| {
-                        let mut row = ui.layout(
-                            flex::row()
-                                .padding(Sides::xy(10.0, 0.0))
-                                .gap(10.0)
-                                .align(Align::Center),
-                        );
-                        let press = row.interact(interact::press());
-                        if press.clicked {
-                            clicked = Some(index);
-                        }
-                        let background = match (index == selected, press.hovered) {
-                            (true, _) => colors::SELECTED,
-                            (false, true) => colors::RAISED,
-                            (false, false) => Color::TRANSPARENT,
-                        };
-                        row.insert(
-                            Rectangle::new()
-                                .background(background)
-                                .radius(BorderRadius::uniform(6.0)),
-                        );
+        scroll_area(&mut self.scroll)
+            .begin(
+                panel
+                    .child()
+                    .item(flow::item().width(Sizing::grow()).height(Sizing::grow())),
+            )
+            .content(|ui| {
+                let mut rows = ui.layout(flow::column());
+                for (index, &dive_index) in logbook.listed.iter().enumerate() {
+                    let dive = &logbook.dives[dive_index];
+                    let mut row = rows
+                        .child_in(Scope::ROOT, Name::Dive(dive_index))
+                        .item(
+                            flow::item()
+                                .width(Sizing::grow())
+                                .height(Sizing::fixed(ROW)),
+                        )
+                        .layout(flow::row().gap(10.0).align(Align::Center))
+                        .pad(Sides::xy(10.0, 0.0));
+                    let press = row.interact(interact::press());
+                    if press.clicked {
+                        clicked = Some(index);
+                    }
+                    let background = match (index == selected, press.hovered) {
+                        (true, _) => colors::SELECTED,
+                        (false, true) => colors::RAISED,
+                        (false, false) => Color::TRANSPARENT,
+                    };
+                    row.insert(
+                        Rectangle::new()
+                            .background(background)
+                            .radius(BorderRadius::all(6.0)),
+                    );
 
-                        // An ignored dive is not counted, and fades
-                        let (number_color, text_color) = match dive.ignored {
-                            true => (colors::MUTED, colors::MUTED),
-                            false => (number_color(&dive.dive_mode), colors::TEXT),
-                        };
-                        let number = numbers[dive_index].map_or(String::new(), |n| format!("#{n}"));
-                        let cells = [
-                            (number, 50.0, number_color, HorizontalAlign::Left),
-                            (
-                                dive.datetime.format("%Y-%m-%d").to_string(),
-                                90.0,
-                                text_color,
-                                HorizontalAlign::Left,
-                            ),
-                            (
-                                format!("{:.1} m", dive.max_depth_m),
-                                64.0,
-                                text_color,
-                                HorizontalAlign::Right,
-                            ),
-                            (
-                                format!("{} min", dive.duration_seconds / 60),
-                                64.0,
-                                text_color,
-                                HorizontalAlign::Right,
-                            ),
-                            (mode_short(dive), 52.0, colors::MUTED, HorizontalAlign::Left),
-                        ];
-                        for (text, width, color, align) in cells {
-                            row.child()
-                                .item(flex::item().width(Sizing::fixed(width)))
-                                .insert(
-                                    Text::new(&text)
-                                        .style(style(14.0, color))
-                                        .options(TextOptions::new().horizontal_align(align)),
-                                );
-                        }
-                    },
-                    |_: Ui<'_>| {},
-                    |mut ui: Ui<'_>, active| {
-                        let thumb = if active {
-                            colors::DEPTH
-                        } else {
-                            colors::BORDER
-                        };
-                        ui.insert(
-                            Rectangle::new()
-                                .background(thumb)
-                                .radius(BorderRadius::uniform(3.0)),
-                        );
-                    },
-                ),
-            );
+                    // An ignored dive is not counted, and fades
+                    let (number_color, text_color) = match dive.ignored {
+                        true => (colors::MUTED, colors::MUTED),
+                        false => (number_color(&dive.dive_mode), colors::TEXT),
+                    };
+                    let number = numbers[dive_index].map_or(String::new(), |n| format!("#{n}"));
+                    let cells = [
+                        (number, 50.0, number_color, HorizontalAlign::Left),
+                        (
+                            dive.datetime.format("%Y-%m-%d").to_string(),
+                            90.0,
+                            text_color,
+                            HorizontalAlign::Left,
+                        ),
+                        (
+                            format!("{:.1} m", dive.max_depth_m),
+                            64.0,
+                            text_color,
+                            HorizontalAlign::Right,
+                        ),
+                        (
+                            format!("{} min", dive.duration_seconds / 60),
+                            64.0,
+                            text_color,
+                            HorizontalAlign::Right,
+                        ),
+                        (mode_short(dive), 52.0, colors::MUTED, HorizontalAlign::Left),
+                    ];
+                    for (text, width, color, align) in cells {
+                        row.child()
+                            .item(flow::item().width(Sizing::fixed(width)))
+                            .insert(
+                                Text::new(&text)
+                                    .style(style(14.0, color))
+                                    .options(TextOptions::new().horizontal_align(align)),
+                            );
+                    }
+                }
+            })
+            .scrollbar(scroll_track, scroll_thumb);
 
         // Under the list, over as many lines as it takes
         if let Some(error) = &logbook.error {
             panel
                 .child()
-                .item(flex::item().width(Sizing::grow()))
+                .item(flow::item().width(Sizing::grow()))
                 .insert(
                     Text::new(error)
                         .style(style(13.0, colors::TEMP))
@@ -435,9 +533,9 @@ impl App {
         clicked.map(Choice::Row).or(choice)
     }
 
-    fn render_dive(&self, ui: Ui<'_>) -> Option<Choice> {
+    fn render_dive<C: Gui>(&self, ui: Ui<'_, C>) -> Option<Choice> {
         let Some(index) = self.logbook.current() else {
-            let mut panel = ui.layout(flex::column().padding(Sides::all(18.0)));
+            let mut panel = ui.layout(flow::column()).pad(Sides::all(18.0));
             panel.insert(card());
             panel.child().insert(
                 Text::new("Every dive is ignored: press a to list them")
@@ -447,26 +545,31 @@ impl App {
         };
         let dive = &self.logbook.dives[index];
 
-        let mut column = ui.layout(flex::column().gap(12.0));
+        let mut column = ui.layout(flow::column().gap(12.0));
         let info = column
             .child()
-            .item(flex::item().width(Sizing::grow()))
-            .build(|ui: Ui<'_>| render_dive_info(ui, dive, self.logbook.numbers[index]));
+            .item(flow::item().width(Sizing::grow()))
+            .build(|ui: Ui<'_, C>| render_dive_info(ui, dive, self.logbook.numbers[index]));
         let profile = column
             .child()
-            .item(flex::item().grow())
-            .build(|ui: Ui<'_>| self.render_profile(ui, index, dive));
+            .item(flow::item().grow())
+            .build(|ui: Ui<'_, C>| self.render_profile(ui, index, dive));
         info.or(profile)
     }
 
     /// `index` is that of `dive` among the dives, to tell whose sample is picked.
-    fn render_profile(&self, ui: Ui<'_>, index: usize, dive: &DiveLog) -> Option<Choice> {
+    fn render_profile<C: Gui>(
+        &self,
+        ui: Ui<'_, C>,
+        index: usize,
+        dive: &DiveLog,
+    ) -> Option<Choice> {
         if !dive.dips.is_empty() {
             render_dips(ui, dive);
             return None;
         }
 
-        let mut panel = ui.layout(flex::column().padding(Sides::all(18.0)).gap(10.0));
+        let mut panel = ui.layout(flow::column().gap(10.0)).pad(Sides::all(18.0));
         panel.insert(card());
 
         if dive.samples.is_empty() {
@@ -481,10 +584,10 @@ impl App {
         // Pointing at the chart picks the sample under the pointer, as does a
         // press or a drag. Done before the readout is built so that it is not
         // a frame late. The area is only known if asked for on every frame.
-        let chart_id = Id::new("depth chart");
-        let area = panel.area(chart_id);
-        let press = panel.interact_widget(chart_id, interact::press());
-        let drag = panel.interact_widget(chart_id, interact::drag());
+        let chart_id = panel.resolve(Scope::ROOT, Name::Chart);
+        let area = panel.node(chart_id).area();
+        let press = panel.node(chart_id).interact(interact::press());
+        let drag = panel.node(chart_id).interact(interact::drag());
         if press.hovered || press.active || drag.active {
             if let (Some(area), Some(pointer)) = (area, panel.mouse_position()) {
                 let plot = ProfileChart::plot(area);
@@ -505,11 +608,11 @@ impl App {
         {
             let mut header = panel
                 .child()
-                .item(flex::item().width(Sizing::grow()))
-                .layout(flex::row().gap(8.0).align(Align::Center));
+                .item(flow::item().width(Sizing::grow()))
+                .layout(flow::row().gap(8.0).align(Align::Center));
             header
                 .child()
-                .item(flex::item().width(Sizing::grow()))
+                .item(flow::item().width(Sizing::grow()))
                 .insert(heading("Depth profile"));
             let mut curves = vec![(
                 vec![("Depth".to_string(), colors::DEPTH)],
@@ -551,9 +654,8 @@ impl App {
             }
             for (labels, key, on) in curves {
                 let clicked = header
-                    .child()
-                    .id(Id::new(("button", key)))
-                    .build(|ui: Ui<'_>| curve_button(ui, &labels, key, on));
+                    .child_in(Scope::ROOT, Name::Button(key))
+                    .build(|ui: Ui<'_, C>| curve_button(ui, &labels, key, on));
                 if clicked {
                     choice = Some(Choice::Key(key));
                 }
@@ -597,7 +699,7 @@ impl App {
                 panel
                     .child()
                     .item(
-                        flex::item()
+                        flow::item()
                             .width(Sizing::grow())
                             .height(Sizing::fixed(18.0)),
                     )
@@ -631,12 +733,11 @@ impl App {
         let cursor = picked.map(|sample| (sample.time_s as f32 / 60.0, sample.depth_m as f32));
         let (time_bound, depth_bound) = (profile.time_bound, profile.depth_bound);
         panel
-            .child()
-            .item(flex::item().grow())
-            .id(chart_id)
-            .build(|mut ui: Ui<'_>| {
-                let gui = ui.context_mut().as_mut();
-                let mut label = |text: String| gui.text_run(&text, style(12.0, colors::MUTED));
+            .child_in(Scope::ROOT, Name::Chart)
+            .item(flow::item().grow())
+            .build(|mut ui: Ui<'_, C>| {
+                let text = ui.context_mut().text();
+                let mut label = |label: String| text.text_run(&label, style(12.0, colors::MUTED));
                 let depth_step = grid_step(depth_bound, 8.0);
                 let depth_labels = steps(depth_bound, depth_step)
                     .map(|metres| (metres, label(format!("{metres:.0} m"))))
@@ -667,8 +768,12 @@ impl App {
     }
 }
 
+/// Text of `size`, its lines 1.2 times that apart.
 fn style(size: f32, color: Color) -> TextStyle<'static> {
-    TextStyle::new().size(size).color(color)
+    TextStyle::new()
+        .size(size)
+        .line_height(LineHeight::Absolute(size * 1.2))
+        .color(color)
 }
 
 fn heading(text: &str) -> Text<'_> {
@@ -676,11 +781,11 @@ fn heading(text: &str) -> Text<'_> {
 }
 
 /// The panel behind a group of things.
-fn card() -> Rectangle {
+fn card() -> Rectangle<'static> {
     Rectangle::new()
         .background(colors::PANEL)
         .border(Border::solid(1.0, colors::BORDER))
-        .radius(BorderRadius::uniform(10.0))
+        .radius(BorderRadius::all(10.0))
 }
 
 /// Text in coloured pieces.
@@ -715,10 +820,10 @@ impl OwnedRichText<'_> {
     }
 }
 
-impl blit::Widget<DesktopContext, blit::state::Node> for OwnedRichText<'_> {
+impl<C: Gui> Widget<C, state::Insert> for OwnedRichText<'_> {
     type Response = ();
 
-    fn build(self, mut ui: Ui<'_, blit::state::Node>) {
+    fn build(self, mut ui: Ui<'_, C, state::Insert>) {
         ui.insert(
             RichText::new(&self.text, &self.spans)
                 .style(self.style)
@@ -727,22 +832,21 @@ impl blit::Widget<DesktopContext, blit::state::Node> for OwnedRichText<'_> {
     }
 }
 
-/// A button showing the key that does the same, given its own id so
+/// A button showing the key that does the same, given its own name so
 /// that the tests find it. Returns whether it was clicked.
-fn key_button<L: blit::Layout<DesktopContext>>(
-    parent: &mut Ui<'_, blit::state::Open<L>>,
+fn key_button<C: Gui, L: blit::Layout<C>>(
+    parent: &mut Ui<'_, C, state::Open<L>>,
     label: &str,
     key: char,
     on: bool,
 ) -> bool {
     parent
-        .child()
-        .id(Id::new(("button", key)))
-        .build(|ui: Ui<'_>| button(ui, &[(label, colors::TEXT)], on))
+        .child_in(Scope::ROOT, Name::Button(key))
+        .build(|ui: Ui<'_, C>| button(ui, &[(label, colors::TEXT)], on))
 }
 
 /// A switch for curves of the chart, each label after a stroke of its colour.
-fn curve_button(ui: Ui<'_>, labels: &[(String, Color)], key: char, on: bool) -> bool {
+fn curve_button<C: Gui>(ui: Ui<'_, C>, labels: &[(String, Color)], key: char, on: bool) -> bool {
     let key = format!("   {key}");
     let text = if on { colors::TEXT } else { colors::MUTED };
     let mut parts = Vec::new();
@@ -757,12 +861,10 @@ fn curve_button(ui: Ui<'_>, labels: &[(String, Color)], key: char, on: bool) -> 
     button(ui, &parts, on)
 }
 
-fn button(ui: Ui<'_>, label: &[(&str, Color)], on: bool) -> bool {
-    let mut button = ui.layout(
-        flex::row()
-            .padding(Sides::xy(12.0, 6.0))
-            .align(Align::Center),
-    );
+fn button<C: Gui>(ui: Ui<'_, C>, label: &[(&str, Color)], on: bool) -> bool {
+    let mut button = ui
+        .layout(flow::row().align(Align::Center))
+        .pad(Sides::xy(12.0, 6.0));
     let press = button.interact(interact::press());
     let background = match (on, press.hovered) {
         (true, _) => colors::SELECTED,
@@ -773,7 +875,7 @@ fn button(ui: Ui<'_>, label: &[(&str, Color)], on: bool) -> bool {
         Rectangle::new()
             .background(background)
             .border(Border::solid(1.0, colors::BORDER))
-            .radius(BorderRadius::uniform(7.0)),
+            .radius(BorderRadius::all(7.0)),
     );
     button
         .child()
@@ -791,8 +893,8 @@ fn number_color(mode: &DiveMode) -> Color {
 }
 
 /// `number` is that of the dive in the logbook.
-fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) -> Option<Choice> {
-    let mut panel = ui.layout(flex::column().padding(Sides::all(18.0)).gap(12.0));
+fn render_dive_info<C: Gui>(ui: Ui<'_, C>, dive: &DiveLog, number: Option<u32>) -> Option<Choice> {
+    let mut panel = ui.layout(flow::column().gap(12.0)).pad(Sides::all(18.0));
     panel.insert(card());
 
     // The title, what kind of dive, and the button to ignore it
@@ -800,8 +902,8 @@ fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) -> Option<C
     {
         let mut title = panel
             .child()
-            .item(flex::item().width(Sizing::grow()))
-            .layout(flex::row().gap(14.0).align(Align::Center));
+            .item(flow::item().width(Sizing::grow()))
+            .layout(flow::row().gap(14.0).align(Align::Center));
         let number = match number {
             Some(number) => format!("Dive #{number}"),
             None => "Dive".to_string(),
@@ -817,7 +919,7 @@ fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) -> Option<C
         let ignored = if dive.ignored { "ignored" } else { "" };
         title
             .child()
-            .item(flex::item().width(Sizing::grow()))
+            .item(flow::item().width(Sizing::grow()))
             .insert(rich(
                 &[
                     (&format!("{:?}", dive.dive_mode), colors::SCUBA),
@@ -845,23 +947,23 @@ fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) -> Option<C
     {
         let mut columns = panel
             .child()
-            .item(flex::item().width(Sizing::grow()))
-            .layout(flex::row().gap(24.0));
+            .item(flow::item().width(Sizing::grow()))
+            .layout(flow::row().gap(24.0));
         for fields in dive_fields(dive) {
             let mut column = columns
                 .child()
-                .item(flex::item().width(Sizing::grow()))
-                .layout(flex::column().gap(5.0));
+                .item(flow::item().width(Sizing::grow()))
+                .layout(flow::column().gap(5.0));
             for (label, value) in fields {
                 // A position opens on Google Maps
                 let position = match label {
-                    "GPS start" => dive.start_position,
-                    "GPS end" => dive.end_position,
+                    "GPS start" => dive.start_position.map(|at| (at, true)),
+                    "GPS end" => dive.end_position.map(|at| (at, false)),
                     _ => None,
                 };
                 field(column.child(), label, |mut ui| match position {
-                    Some(at) => {
-                        if link(ui, Id::new(("link", label)), &value) {
+                    Some((at, start)) => {
+                        if link(ui, Name::Position { start }, &value) {
                             open = Some(maps_url(at));
                         }
                     }
@@ -891,8 +993,9 @@ fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) -> Option<C
         }
         let label = if i == 0 { "Tissues" } else { "" };
         field(panel.child(), label, |ui| {
-            let mut row = ui.layout(flex::row().gap(12.0).align(Align::End));
-            row.child().build(|ui: Ui<'_>| tissue_bars(ui, pressures));
+            let mut row = ui.layout(flow::row().gap(12.0).align(Align::End));
+            row.child()
+                .build(|ui: Ui<'_, C>| tissue_bars(ui, pressures));
             row.child().insert(
                 Text::new(&format!(
                     "{gas} {} mbar at the start",
@@ -911,10 +1014,10 @@ fn render_dive_info(ui: Ui<'_>, dive: &DiveLog, number: Option<u32>) -> Option<C
 
 /// A map pin, then `text`, that light up under the pointer. Returns
 /// whether it was clicked.
-fn link(ui: Ui<'_>, id: Id, text: &str) -> bool {
-    let mut row = ui.layout(flex::row());
-    row.child().id(id).build(|ui: Ui<'_>| {
-        let mut link = ui.layout(flex::row().gap(6.0).align(Align::Center));
+fn link<C: Gui>(ui: Ui<'_, C>, name: Name, text: &str) -> bool {
+    let mut row = ui.layout(flow::row());
+    row.child_in(Scope::ROOT, name).build(|ui: Ui<'_, C>| {
+        let mut link = ui.layout(flow::row().gap(6.0).align(Align::Center));
         let press = link.interact(interact::press());
         let color = if press.hovered {
             colors::TEXT
@@ -931,13 +1034,20 @@ fn link(ui: Ui<'_>, id: Id, text: &str) -> bool {
 /// A map pin, as tall as a line of text.
 struct Pin(Color);
 
-impl<C: blit_gui::Context> Atom<C> for Pin {
-    fn measure(&self, _: &mut AtomCx<'_, C>, constraints: Constraints<f32>) -> Size<f32> {
-        constraints.constrain(Size::new(10.0, 14.0))
-    }
+impl<C: Gui> Widget<C, state::Insert> for Pin {
+    type Response = ();
 
-    fn paint(&self, cx: &mut AtomCx<'_, C>, area: LogicalRect) {
-        let gui = cx.context_mut().as_mut();
+    fn build(self, mut ui: Ui<'_, C, state::Insert>) {
+        ui.measure(|_, constraints| constraints.constrain(Size::new(10.0, 14.0)));
+        ui.paint(move |cx, area| self.paint(cx.context_mut(), area));
+    }
+}
+
+impl Pin {
+    fn paint<C: Gui>(&self, context: &mut C, area: LogicalRect) {
+        if !shows(area) {
+            return;
+        }
         let (x, y, radius) = (area.x + area.width / 2.0, area.y + 5.0, 5.0);
         // The point below the head, then the head with a hole
         let point = [
@@ -945,22 +1055,16 @@ impl<C: blit_gui::Context> Atom<C> for Pin {
             MeshVertex::new(x + radius * 0.8, y + radius * 0.6, self.0),
             MeshVertex::new(x, area.y + 14.0, self.0),
         ];
-        gui.paint_mesh(Mesh {
-            vertices: &point,
-            indices: &[0, 1, 2],
-        });
-        let disc = |radius: f32, color: Color| {
-            DrawRectangle::new(LogicalRect::new(
-                x - radius,
-                y - radius,
-                radius * 2.0,
-                radius * 2.0,
-            ))
-            .background(color)
-            .radius(BorderRadius::uniform(radius))
+        paint_mesh(context, &point, &[0, 1, 2]);
+        let disc = |radius: f32, color: Color, context: &mut C| {
+            let area = LogicalRect::new(x - radius, y - radius, radius * 2.0, radius * 2.0);
+            Rectangle::new()
+                .background(color)
+                .radius(BorderRadius::all(radius))
+                .paint(area, context);
         };
-        gui.paint_rectangle(disc(radius, self.0));
-        gui.paint_rectangle(disc(1.8, colors::PANEL));
+        disc(radius, self.0, context);
+        disc(1.8, colors::PANEL, context);
     }
 }
 
@@ -986,22 +1090,26 @@ fn open_in_browser(url: &str) {
 }
 
 /// A label, then what `value` builds beside it.
-fn field(ui: Ui<'_, blit::state::Child<flex::Item>>, label: &str, value: impl FnOnce(Ui<'_>)) {
+fn field<C: Gui>(
+    ui: Ui<'_, C, state::Child<flow::Item<f32>>>,
+    label: &str,
+    value: impl FnOnce(Ui<'_, C>),
+) {
     let mut row = ui
-        .item(flex::item().width(Sizing::grow()))
-        .layout(flex::row().align(Align::Start));
+        .item(flow::item().width(Sizing::grow()))
+        .layout(flow::row().align(Align::Start));
     row.child()
-        .item(flex::item().width(Sizing::fixed(96.0)))
+        .item(flow::item().width(Sizing::fixed(96.0)))
         .insert(Text::new(label).style(style(14.0, colors::MUTED)));
     row.child()
-        .item(flex::item().width(Sizing::grow()))
+        .item(flow::item().width(Sizing::grow()))
         .build(value);
 }
 
 /// One bar per tissue compartment, from the least to the most loaded.
-fn tissue_bars(ui: Ui<'_>, pressures: &[f64]) {
+fn tissue_bars<C: Gui>(ui: Ui<'_, C>, pressures: &[f64]) {
     let (min, max) = range(pressures.iter().copied());
-    let mut bars = ui.layout(flex::row().gap(2.0).align(Align::End));
+    let mut bars = ui.layout(flow::row().gap(2.0).align(Align::End));
     for &pressure in pressures {
         let level = if max > min {
             (pressure - min) / (max - min)
@@ -1009,18 +1117,22 @@ fn tissue_bars(ui: Ui<'_>, pressures: &[f64]) {
             0.0
         };
         bars.child()
-            .item(flex::item().fixed(7.0, 4.0 + 16.0 * level as f32))
+            .item(
+                flow::item()
+                    .width(Sizing::fixed(7.0))
+                    .height(Sizing::fixed(4.0 + 16.0 * level as f32)),
+            )
             .insert(
                 Rectangle::new()
                     .background(colors::DEPTH)
-                    .radius(BorderRadius::uniform(2.0)),
+                    .radius(BorderRadius::all(2.0)),
             );
     }
 }
 
 /// Freedive sessions have no depth samples: list the dips instead of a chart.
-fn render_dips(ui: Ui<'_>, dive: &DiveLog) {
-    let mut panel = ui.layout(flex::column().padding(Sides::all(18.0)).gap(6.0));
+fn render_dips<C: Gui>(ui: Ui<'_, C>, dive: &DiveLog) {
+    let mut panel = ui.layout(flow::column().gap(6.0)).pad(Sides::all(18.0));
     panel.insert(card());
     panel.child().insert(heading("Dips"));
 
@@ -1031,10 +1143,10 @@ fn render_dips(ui: Ui<'_>, dive: &DiveLog) {
         } else {
             colors::TEXT
         };
-        let mut line = panel.child().layout(flex::row());
+        let mut line = panel.child().layout(flow::row());
         for cell in cells {
             line.child()
-                .item(flex::item().width(Sizing::fixed(90.0)))
+                .item(flow::item().width(Sizing::fixed(90.0)))
                 .insert(
                     Text::new(&cell)
                         .style(style(14.0, color))
@@ -1063,118 +1175,129 @@ struct BarRow {
 
 /// The whole logbook in figures: totals, dives per year and per month of
 /// the year with a colour per country, air consumption month after month.
-fn render_stats(ui: Ui<'_>, stats: &Stats, scroll: &mut ScrollState) {
-    let mut page = ui.layout(flex::column());
-    page.child().item(flex::item().grow()).build(
-        ScrollArea::new(scroll)
-            .clip(BoundsClip)
-            .scrollbar_thickness(6.0)
-            .minimum_thumb_extent(24.0)
-            .build_scrollbar(
-                |ui: Ui<'_>| {
-                    let mut column = ui.layout(flex::column().gap(12.0));
-                    column
-                        .child()
-                        .item(flex::item().width(Sizing::grow()))
-                        .build(|ui: Ui<'_>| render_totals(ui, stats));
+fn render_stats<C: Gui>(ui: Ui<'_, C>, stats: &Stats, scroll: &mut ScrollState<f32>) {
+    let mut page = ui.layout(flow::column());
+    scroll_area(scroll)
+        .begin(page.child().item(flow::item().grow()))
+        .content(|ui| {
+            let mut column = ui.layout(flow::column().gap(12.0));
+            column
+                .child()
+                .item(flow::item().width(Sizing::grow()))
+                .build(|ui: Ui<'_, C>| render_totals(ui, stats));
 
-                    // A bar cut in stretches, one per country
-                    let by_country = |period: &Period| -> Vec<(f32, Color)> {
-                        period
-                            .by_country
-                            .iter()
-                            .enumerate()
-                            .map(|(country, &dives)| (dives as f32, country_color(stats, country)))
-                            .collect()
-                    };
-                    let years = stats
-                        .years
-                        .iter()
-                        .map(|year| BarRow {
-                            label: year.label.clone(),
-                            parts: by_country(year),
-                            text: format!(
-                                "{} dives  {}  depth avg {:.1} m, max {:.1} m",
-                                year.dives,
-                                hours(year.time_s),
-                                year.avg_depth_m(),
-                                year.max_depth_m,
-                            ),
-                        })
-                        .collect();
-                    column
-                        .child()
-                        .item(flex::item().width(Sizing::grow()))
-                        .build(|ui: Ui<'_>| bar_chart(ui, "Per year", [44.0, 340.0], years));
+            // A bar cut in stretches, one per country
+            let by_country = |period: &Period| -> Vec<(f32, Color)> {
+                period
+                    .by_country
+                    .iter()
+                    .enumerate()
+                    .map(|(country, &dives)| (dives as f32, country_color(stats, country)))
+                    .collect()
+            };
+            let years = stats
+                .years
+                .iter()
+                .map(|year| BarRow {
+                    label: year.label.clone(),
+                    parts: by_country(year),
+                    text: format!(
+                        "{} dives  {}  depth avg {:.1} m, max {:.1} m",
+                        year.dives,
+                        hours(year.time_s),
+                        year.avg_depth_m(),
+                        year.max_depth_m,
+                    ),
+                })
+                .collect();
+            column
+                .child()
+                .item(flow::item().width(Sizing::grow()))
+                .build(|ui: Ui<'_, C>| bar_chart(ui, "Per year", [44.0, 340.0], years));
 
-                    let months = stats
-                        .months
-                        .iter()
-                        .map(|month| BarRow {
-                            label: month.label.clone(),
-                            parts: by_country(month),
-                            text: match month.dives {
-                                0 => String::new(),
-                                dives => format!("{dives} dives  {}", hours(month.time_s)),
-                            },
-                        })
-                        .collect();
-                    // Mean of the dives of each month, a dive counting once
-                    // whatever its length
-                    let consumption = stats
-                        .sac_months
-                        .iter()
-                        .map(|month| {
-                            let sac = month.avg_sac_l_min().unwrap_or(0.0);
-                            BarRow {
-                                label: month.label.clone(),
-                                parts: vec![(sac as f32, colors::PRESSURE)],
-                                text: format!("{sac:.1} l/min  {} dives", month.sac_dives),
-                            }
-                        })
-                        .collect();
-                    let mut columns = column
-                        .child()
-                        .item(flex::item().width(Sizing::grow()))
-                        .layout(flex::row().gap(12.0));
-                    columns
-                        .child()
-                        .item(flex::item().width(Sizing::grow()))
-                        .build(|ui: Ui<'_>| {
-                            bar_chart(ui, "Per month of the year", [44.0, 130.0], months)
-                        });
-                    columns
-                        .child()
-                        .item(flex::item().width(Sizing::grow()))
-                        .build(|ui: Ui<'_>| {
-                            bar_chart(
-                                ui,
-                                "Air used at the surface, per month",
-                                [64.0, 150.0],
-                                consumption,
-                            )
-                        });
-                },
-                |_: Ui<'_>| {},
-                |mut ui: Ui<'_>, active| {
-                    let thumb = if active {
-                        colors::DEPTH
-                    } else {
-                        colors::BORDER
-                    };
-                    ui.insert(
-                        Rectangle::new()
-                            .background(thumb)
-                            .radius(BorderRadius::uniform(3.0)),
-                    );
-                },
-            ),
+            let months = stats
+                .months
+                .iter()
+                .map(|month| BarRow {
+                    label: month.label.clone(),
+                    parts: by_country(month),
+                    text: match month.dives {
+                        0 => String::new(),
+                        dives => format!("{dives} dives  {}", hours(month.time_s)),
+                    },
+                })
+                .collect();
+            // Mean of the dives of each month, a dive counting once
+            // whatever its length
+            let consumption = stats
+                .sac_months
+                .iter()
+                .map(|month| {
+                    let sac = month.avg_sac_l_min().unwrap_or(0.0);
+                    BarRow {
+                        label: month.label.clone(),
+                        parts: vec![(sac as f32, colors::PRESSURE)],
+                        text: format!("{sac:.1} l/min  {} dives", month.sac_dives),
+                    }
+                })
+                .collect();
+            let mut columns = column
+                .child()
+                .item(flow::item().width(Sizing::grow()))
+                .layout(flow::row().gap(12.0));
+            columns
+                .child()
+                .item(flow::item().width(Sizing::grow()))
+                .build(|ui: Ui<'_, C>| {
+                    bar_chart(ui, "Per month of the year", [44.0, 130.0], months)
+                });
+            columns
+                .child()
+                .item(flow::item().width(Sizing::grow()))
+                .build(|ui: Ui<'_, C>| {
+                    bar_chart(
+                        ui,
+                        "Air used at the surface, per month",
+                        [64.0, 150.0],
+                        consumption,
+                    )
+                });
+        })
+        .scrollbar(scroll_track, scroll_thumb);
+}
+
+/// The scroll areas of the window: the list and the statistics.
+fn scroll_area(state: &mut ScrollState<f32>) -> Scroll<'_, f32> {
+    Scroll::new(state)
+        .inertia_friction(6.0)
+        .minimum_thumb_extent(24.0)
+}
+
+/// The track of a scroll bar, unpainted: it sets the room the bar takes
+/// beside the content.
+fn scroll_track<C: Gui>(ui: Ui<'_, C>) {
+    ui.constrain(Constraints {
+        min: Size::new(6.0, 0.0),
+        max: Size::new(6.0, f32::INFINITY),
+    });
+}
+
+fn scroll_thumb<C: Gui>(mut ui: Ui<'_, C>, active: bool) {
+    let thumb = if active {
+        colors::DEPTH
+    } else {
+        colors::BORDER
+    };
+    ui.insert(
+        Rectangle::new()
+            .background(thumb)
+            .radius(BorderRadius::all(3.0)),
     );
 }
 
 /// Totals, records and the colours of the countries.
-fn render_totals(ui: Ui<'_>, stats: &Stats) {
-    let mut panel = ui.layout(flex::column().padding(Sides::all(18.0)).gap(8.0));
+fn render_totals<C: Gui>(ui: Ui<'_, C>, stats: &Stats) {
+    let mut panel = ui.layout(flow::column().gap(8.0)).pad(Sides::all(18.0));
     panel.insert(card());
     panel
         .child()
@@ -1188,16 +1311,19 @@ fn render_totals(ui: Ui<'_>, stats: &Stats) {
 
     let mut legend = panel
         .child()
-        .layout(flex::row().gap(18.0).align(Align::Center));
+        .layout(flow::row().gap(18.0).align(Align::Center));
     for (index, (name, dives)) in stats.countries.iter().enumerate() {
         let name = if name.is_empty() { "no country" } else { name };
         let mut entry = legend
             .child()
-            .layout(flex::row().gap(6.0).align(Align::Center));
-        entry.child().item(flex::item().fixed(12.0, 12.0)).insert(
+            .layout(flow::row().gap(6.0).align(Align::Center));
+        let square = flow::item()
+            .width(Sizing::fixed(12.0))
+            .height(Sizing::fixed(12.0));
+        entry.child().item(square).insert(
             Rectangle::new()
                 .background(country_color(stats, index))
-                .radius(BorderRadius::uniform(3.0)),
+                .radius(BorderRadius::all(3.0)),
         );
         entry
             .child()
@@ -1207,8 +1333,8 @@ fn render_totals(ui: Ui<'_>, stats: &Stats) {
 
 /// Horizontal bars on one scale, a row each, between `widths`: that of the
 /// labels and that of the figures.
-fn bar_chart(ui: Ui<'_>, title: &str, widths: [f32; 2], rows: Vec<BarRow>) {
-    let mut panel = ui.layout(flex::column().padding(Sides::all(18.0)).gap(6.0));
+fn bar_chart<C: Gui>(ui: Ui<'_, C>, title: &str, widths: [f32; 2], rows: Vec<BarRow>) {
+    let mut panel = ui.layout(flow::column().gap(6.0)).pad(Sides::all(18.0));
     panel.insert(card());
     panel.child().insert(heading(title));
 
@@ -1217,24 +1343,24 @@ fn bar_chart(ui: Ui<'_>, title: &str, widths: [f32; 2], rows: Vec<BarRow>) {
     for row in &rows {
         let mut line = panel
             .child()
-            .item(flex::item().width(Sizing::grow()))
-            .layout(flex::row().gap(10.0).align(Align::Center));
+            .item(flow::item().width(Sizing::grow()))
+            .layout(flow::row().gap(10.0).align(Align::Center));
         line.child()
-            .item(flex::item().width(Sizing::fixed(widths[0])))
+            .item(flow::item().width(Sizing::fixed(widths[0])))
             .insert(Text::new(&row.label).style(style(13.0, colors::MUTED)));
         line.child()
             .item(
-                flex::item()
+                flow::item()
                     .width(Sizing::grow())
                     .height(Sizing::fixed(14.0)),
             )
-            .build(|ui: Ui<'_>| {
-                let mut bar = ui.layout(flex::row());
+            .build(|ui: Ui<'_, C>| {
+                let mut bar = ui.layout(flow::row());
                 for &(value, color) in &row.parts {
                     let share = if longest > 0.0 { value / longest } else { 0.0 };
                     bar.child()
                         .item(
-                            flex::item()
+                            flow::item()
                                 .width(Sizing::percent(share))
                                 .height(Sizing::grow()),
                         )
@@ -1242,7 +1368,7 @@ fn bar_chart(ui: Ui<'_>, title: &str, widths: [f32; 2], rows: Vec<BarRow>) {
                 }
             });
         line.child()
-            .item(flex::item().width(Sizing::fixed(widths[1])))
+            .item(flow::item().width(Sizing::fixed(widths[1])))
             .insert(Text::new(&row.text).style(style(13.0, colors::TEXT)));
     }
 }
@@ -1297,13 +1423,20 @@ impl ProfileChart {
     }
 }
 
-impl<C: blit_gui::Context> Atom<C> for ProfileChart {
-    fn measure(&self, _: &mut AtomCx<'_, C>, constraints: Constraints<f32>) -> Size<f32> {
-        constraints.constrain(Size::ZERO)
-    }
+impl<C: Gui> Widget<C, state::Insert> for ProfileChart {
+    type Response = ();
 
-    fn paint(&self, cx: &mut AtomCx<'_, C>, area: LogicalRect) {
-        let gui = cx.context_mut().as_mut();
+    fn build(self, mut ui: Ui<'_, C, state::Insert>) {
+        ui.measure(|_, constraints| constraints.constrain(Size::ZERO));
+        ui.paint(move |cx, area| self.paint(cx.context_mut(), area));
+    }
+}
+
+impl ProfileChart {
+    fn paint<C: Gui>(&self, context: &mut C, area: LogicalRect) {
+        if !shows(area) {
+            return;
+        }
         let plot = Self::plot(area);
         let at = |&(minutes, metres): &(f32, f32)| {
             (
@@ -1311,32 +1444,33 @@ impl<C: blit_gui::Context> Atom<C> for ProfileChart {
                 plot.y + metres / self.depth_bound * plot.height,
             )
         };
-        let line = |x: f32, y: f32, width: f32, height: f32, color: Color| {
-            DrawRectangle::new(LogicalRect::new(x, y, width, height)).background(color)
+        let line = |context: &mut C, x: f32, y: f32, width: f32, height: f32, color: Color| {
+            Rectangle::new()
+                .background(color)
+                .paint(LogicalRect::new(x, y, width, height), context);
         };
 
+        let muted = context.store_mut().slice_from(&[colors::MUTED]);
         let label_options = TextOptions::new().vertical_align(VerticalAlign::Center);
         for &(metres, text) in &self.depth_labels {
             let y = plot.y + metres / self.depth_bound * plot.height;
-            gui.paint_rectangle(line(plot.x, y, plot.width, 1.0, colors::GRID));
-            gui.paint_text(TextRequest {
-                text,
-                colors: &[colors::MUTED],
-                area: LogicalRect::new(area.x, y - 10.0, Self::LEFT - 10.0, 20.0),
-                offset_x: 0.0,
-                options: label_options.horizontal_align(HorizontalAlign::Right),
-            });
+            line(context, plot.x, y, plot.width, 1.0, colors::GRID);
+            let label = FrameText::new(text, muted)
+                .options(label_options.horizontal_align(HorizontalAlign::Right));
+            context.paint(
+                LogicalRect::new(area.x, y - 10.0, Self::LEFT - 10.0, 20.0),
+                &label,
+            );
         }
         for &(minutes, text) in &self.time_labels {
             let x = plot.x + minutes / self.time_bound * plot.width;
-            gui.paint_rectangle(line(x, plot.y, 1.0, plot.height, colors::GRID));
-            gui.paint_text(TextRequest {
-                text,
-                colors: &[colors::MUTED],
-                area: LogicalRect::new(x - 40.0, plot.y + plot.height + 4.0, 80.0, 20.0),
-                offset_x: 0.0,
-                options: label_options.horizontal_align(HorizontalAlign::Center),
-            });
+            line(context, x, plot.y, 1.0, plot.height, colors::GRID);
+            let label = FrameText::new(text, muted)
+                .options(label_options.horizontal_align(HorizontalAlign::Center));
+            context.paint(
+                LogicalRect::new(x - 40.0, plot.y + plot.height + 4.0, 80.0, 20.0),
+                &label,
+            );
         }
 
         // The water down to the depth curve, lighter at the surface
@@ -1344,10 +1478,7 @@ impl<C: blit_gui::Context> Atom<C> for ProfileChart {
             let points: Vec<(f32, f32)> = depth.iter().map(at).collect();
             let (vertices, indices) =
                 fill_down(plot.y, &points, colors::SURFACE_WATER, colors::DEEP_WATER);
-            gui.paint_mesh(Mesh {
-                vertices: &vertices,
-                indices: &indices,
-            });
+            paint_mesh(context, &vertices, &indices);
         }
 
         // The deco stop: the water above it in red, then a red line where
@@ -1356,18 +1487,12 @@ impl<C: blit_gui::Context> Atom<C> for ProfileChart {
             let points: Vec<(f32, f32)> = stop.iter().map(at).collect();
             let (vertices, indices) =
                 fill_down(plot.y, &points, colors::DECO_AREA, colors::DECO_AREA);
-            gui.paint_mesh(Mesh {
-                vertices: &vertices,
-                indices: &indices,
-            });
+            paint_mesh(context, &vertices, &indices);
             for run in stop.chunk_by(|a, b| (a.1 > 0.0) == (b.1 > 0.0)) {
                 if run[0].1 > 0.0 {
                     let run: Vec<(f32, f32)> = run.iter().map(at).collect();
                     let (vertices, indices) = stroke(&run, 2.0, colors::DECO);
-                    gui.paint_mesh(Mesh {
-                        vertices: &vertices,
-                        indices: &indices,
-                    });
+                    paint_mesh(context, &vertices, &indices);
                 }
             }
         }
@@ -1380,20 +1505,34 @@ impl<C: blit_gui::Context> Atom<C> for ProfileChart {
         for (points, color) in curves {
             let points: Vec<(f32, f32)> = points.iter().map(at).collect();
             let (vertices, indices) = stroke(&points, 2.0, color);
-            gui.paint_mesh(Mesh {
-                vertices: &vertices,
-                indices: &indices,
-            });
+            paint_mesh(context, &vertices, &indices);
         }
 
         if let Some(cursor) = self.cursor {
             let (x, y) = at(&cursor);
-            gui.paint_rectangle(line(x, plot.y, 1.0, plot.height, colors::TIME));
-            gui.paint_rectangle(
-                line(x - 4.0, y - 4.0, 8.0, 8.0, colors::TIME).radius(BorderRadius::uniform(4.0)),
-            );
+            line(context, x, plot.y, 1.0, plot.height, colors::TIME);
+            Rectangle::new()
+                .background(colors::TIME)
+                .radius(BorderRadius::all(4.0))
+                .paint(LogicalRect::new(x - 4.0, y - 4.0, 8.0, 8.0), context);
         }
     }
+}
+
+/// Paint triangles, within the box around them.
+fn paint_mesh<C: Gui>(context: &mut C, vertices: &[MeshVertex], indices: &[u32]) {
+    let (mut left, mut top) = (f32::INFINITY, f32::INFINITY);
+    let (mut right, mut bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &index in indices {
+        let point = vertices[index as usize].position;
+        left = left.min(point.x);
+        top = top.min(point.y);
+        right = right.max(point.x);
+        bottom = bottom.max(point.y);
+    }
+    let bounds = LogicalRect::new(left, top, right - left, bottom - top);
+    // Nothing is painted without triangles, whatever the box
+    Mesh { vertices, indices }.paint(bounds, context);
 }
 
 /// Triangles filling from `top` down to `points`, in `upper` colour at the
@@ -1448,9 +1587,9 @@ fn stroke(points: &[(f32, f32)], width: f32, color: Color) -> (Vec<MeshVertex>, 
 mod tests {
     use std::time::Duration;
 
-    use blit::{Frame, FrameInfo, Modifiers, MouseButton, Point};
+    use blit::input::{Modifiers, MouseButton};
+    use blit::{FrameInfo, Point, Tree};
     use blit_cpu::{Renderer, RendererConfig, VecBuffer, Xrgb8888};
-    use blit_gui::{GuiContext, TextSystem};
 
     use super::*;
     use crate::types::Sample;
@@ -1458,36 +1597,96 @@ mod tests {
     const WIDTH: f32 = 1400.0;
     const HEIGHT: f32 = 900.0;
 
+    /// The window painted into memory, by the renderer the desktop uses.
+    struct Offscreen {
+        renderer: Renderer<VecBuffer<Xrgb8888>>,
+    }
+
+    impl blit::Context for Offscreen {
+        type Scalar = f32;
+    }
+
+    impl HasFrameStore for Offscreen {
+        fn store(&self) -> &FrameStore {
+            self.renderer.store()
+        }
+
+        fn store_mut(&mut self) -> FrameStoreMut<'_> {
+            self.renderer.store_mut()
+        }
+    }
+
+    impl blit_gui::Context for Offscreen {
+        fn text(&mut self) -> &mut dyn TextSystem {
+            self.renderer.text()
+        }
+    }
+
+    impl blit_widget::Context for Offscreen {
+        const SLOP: f32 = <Window as blit_widget::Context>::SLOP;
+        const MOUSE_SLOP: f32 = <Window as blit_widget::Context>::MOUSE_SLOP;
+    }
+
+    impl<T> Paint<T> for Offscreen
+    where
+        Renderer<VecBuffer<Xrgb8888>>: Paint<T>,
+    {
+        fn paint(&mut self, area: LogicalRect, command: &T) {
+            if shows(area) {
+                self.renderer.paint(area, command);
+            }
+        }
+    }
+
+    impl Gui for Offscreen {
+        fn quit(&mut self) {}
+    }
+
     /// The window's frames built off-screen, once it has taken `inputs`,
     /// a frame each.
-    fn render(app: &mut App, inputs: &[Input<f32>]) -> (Frame<DesktopContext>, DesktopContext) {
-        let text = TextSystem::new(
-            TextConfig::new().font(FontId::default(), FONTS.map(Family::named)),
-            blit_text_parley::Backend::new(),
-        )
-        .unwrap();
-        let graphics = Box::new(cpu::Backend::new(cpu::Config::default()));
-        let mut context = DesktopContext::new(GuiContext::new(text), graphics);
-        let mut frame = Frame::default();
-        let info = FrameInfo::new(Size::new(WIDTH, HEIGHT));
+    fn render(app: &mut App, inputs: &[Input<f32>]) -> (Tree<Offscreen>, Offscreen) {
+        render_in(app, Size::new(WIDTH, HEIGHT), inputs)
+    }
+
+    /// The same in a window of `size`.
+    fn render_in(
+        app: &mut App,
+        size: Size<f32>,
+        inputs: &[Input<f32>],
+    ) -> (Tree<Offscreen>, Offscreen) {
+        let buffer = VecBuffer::new(size.width as usize, size.height as usize);
+        let renderer = Renderer::new(buffer, Box::new(text_system()), RendererConfig::default());
+        let mut context = Offscreen { renderer };
+        let mut tree = Tree::default();
+        let info = FrameInfo::new(size);
         // Twice first: the list and the chart place themselves from the
         // frame before. Once more after, for what a click changed.
-        let inputs = [Input::None; 2].iter().chain(inputs).chain(&[Input::None]);
-        for (pass, &input) in inputs.enumerate() {
+        let none = Input::None;
+        let inputs = [&none, &none].into_iter().chain(inputs).chain([&none]);
+        for (pass, input) in inputs.enumerate() {
             let now = Duration::from_millis(pass as u64 * 10);
-            frame.build(&mut context, info, now, input, |ui: Ui<'_>| app.render(ui));
-            frame.layout(&mut context);
+            tree.build(
+                &mut context,
+                info,
+                now,
+                input.clone(),
+                |ui: Ui<'_, Offscreen>| app.render(ui),
+            );
+            tree.layout(&mut context);
         }
-        (frame, context)
+        (tree, context)
     }
 
     /// The pixels of the window, painted off-screen.
-    fn paint(mut frame: Frame<DesktopContext>, mut context: DesktopContext) -> Vec<u32> {
-        frame.paint(&mut context);
-        let buffer = VecBuffer::<Xrgb8888>::new(WIDTH as usize, HEIGHT as usize);
-        let mut renderer = Renderer::new(buffer, RendererConfig::default());
-        renderer.render(context.gui.render_input(), 0);
-        renderer
+    fn paint(mut tree: Tree<Offscreen>, mut context: Offscreen) -> Vec<u32> {
+        tree.paint(
+            &mut context,
+            |context, area, radius| context.renderer.push_clip(area, radius),
+            |context| context.renderer.pop_clip(),
+        );
+        context.renderer.render(0);
+        context
+            .renderer
             .buffer()
             .pixels()
             .iter()
@@ -1499,9 +1698,14 @@ mod tests {
         (color.red as u32) << 16 | (color.green as u32) << 8 | color.blue as u32
     }
 
-    /// Where the widget `id` lies once the window is built.
-    fn area(app: &mut App, id: Id) -> LogicalRect {
-        render(app, &[]).0.area(id).unwrap()
+    /// Where the widget named `name` lies in `tree`, if it is there.
+    fn find(tree: &Tree<Offscreen>, name: Name) -> Option<LogicalRect> {
+        tree.find(Scope::ROOT, name).and_then(|id| tree.area(id))
+    }
+
+    /// Where the widget named `name` lies once the window is built.
+    fn area(app: &mut App, name: Name) -> LogicalRect {
+        find(&render(app, &[]).0, name).unwrap()
     }
 
     fn click(area: LogicalRect) -> [Input<f32>; 2] {
@@ -1558,7 +1762,7 @@ mod tests {
             }
         }
         let mut app = App::new(Logbook::new(PathBuf::new(), dives));
-        let chart = ProfileChart::plot(area(&mut app, Id::new("depth chart")));
+        let chart = ProfileChart::plot(area(&mut app, Name::Chart));
         // Half way through the dive, at 30 m, with a stop at 6 m
         let red = |app: &mut App, inputs: &[Input<f32>]| {
             let pixels = {
@@ -1571,7 +1775,7 @@ mod tests {
         };
         assert!(red(&mut app, &[]));
         // c hides it, as its button does
-        assert!(!red(&mut app, &[Input::Text('c')]));
+        assert!(!red(&mut app, &[Input::Text("c".into())]));
     }
 
     #[test]
@@ -1593,24 +1797,21 @@ mod tests {
         let mut app = App::new(Logbook::new(PathBuf::new(), dives));
         app.open_url = record;
 
-        let link = area(&mut app, Id::new(("link", "GPS end")));
+        let link = area(&mut app, Name::Position { start: false });
         render(&mut app, &click(link));
         assert_eq!(
             OPENED.take(),
             ["https://www.google.com/maps/search/?api=1&query=35.86868,14.35122"]
         );
         // No position at the start of these dives
-        assert!(render(&mut app, &[])
-            .0
-            .area(Id::new(("link", "GPS start")))
-            .is_none());
+        assert!(find(&render(&mut app, &[]).0, Name::Position { start: true }).is_none());
     }
 
     #[test]
     fn a_click_on_a_row_selects_its_dive() {
         let mut app = app();
         // The oldest dive is the last row
-        let row = area(&mut app, Id::new(("dive", 0usize)));
+        let row = area(&mut app, Name::Dive(0));
         render(&mut app, &click(row));
         assert_eq!(app.logbook.selected, 2);
         assert_eq!(app.logbook.current(), Some(0));
@@ -1619,23 +1820,40 @@ mod tests {
     #[test]
     fn buttons_do_what_their_keys_do() {
         let mut app = app();
-        let temp = area(&mut app, Id::new(("button", 't')));
+        let temp = area(&mut app, Name::Button('t'));
         render(&mut app, &click(temp));
         assert!(!app.show_temp);
 
-        let stats = area(&mut app, Id::new(("button", 's')));
+        let stats = area(&mut app, Name::Button('s'));
         render(&mut app, &click(stats));
         assert!(app.stats.is_some());
         // The same button leads back
-        let back = area(&mut app, Id::new(("button", 's')));
+        let back = area(&mut app, Name::Button('s'));
         render(&mut app, &click(back));
         assert!(app.stats.is_none());
     }
 
     #[test]
+    fn a_narrow_window_squeezes_the_cards() {
+        // The switches of the curves want more room than the card has: the
+        // title gives way, and the card and its chart keep inside
+        let mut dives = dives();
+        for dive in &mut dives {
+            for (i, sample) in dive.samples.iter_mut().enumerate() {
+                sample.pressure_bar = Some(200.0 - 2.0 * i as f64);
+            }
+        }
+        let mut app = App::new(Logbook::new(PathBuf::new(), dives));
+        let (tree, _) = render_in(&mut app, Size::new(1000.0, 700.0), &[]);
+        let chart = find(&tree, Name::Chart).unwrap();
+        // Off the margin of the window and the padding of the card
+        assert_eq!(chart.x + chart.width, 1000.0 - 12.0 - 18.0);
+    }
+
+    #[test]
     fn pointing_at_the_chart_picks_the_nearest_sample() {
         let mut app = app();
-        let chart = ProfileChart::plot(area(&mut app, Id::new("depth chart")));
+        let chart = ProfileChart::plot(area(&mut app, Name::Chart));
         // Half way along the time axis, which ends at 10 minutes
         let position = Point::new(chart.x + chart.width / 2.0, chart.y + 10.0);
         render(
@@ -1651,7 +1869,7 @@ mod tests {
     #[test]
     fn the_window_draws_the_profile() {
         let mut app = app();
-        let chart = ProfileChart::plot(area(&mut app, Id::new("depth chart")));
+        let chart = ProfileChart::plot(area(&mut app, Name::Chart));
         let (frame, context) = render(&mut app, &[]);
         let pixels = paint(frame, context);
         let at = |x: f32, y: f32| pixels[y as usize * WIDTH as usize + x as usize];

@@ -1,6 +1,7 @@
 mod ble;
 mod dsx;
 mod fit;
+mod flow;
 mod gui;
 mod merge;
 mod parser;

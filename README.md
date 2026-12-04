@@ -34,8 +34,6 @@ cd dive-rs
 cargo build --release
 ```
 
-The window toolkit, [blit](https://github.com/nicoburniske/blit), turns on one nightly-only lint; `.cargo/config.toml` lets the stable compiler build it.
-
 ## Usage
 
 ### Scan for devices
