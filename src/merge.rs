@@ -12,6 +12,7 @@ const MAX_SHIFT_S: i64 = 120;
 /// Samples below this depth say little about when things happened
 const MIN_DEPTH_M: f64 = 1.0;
 const MIN_POINTS: usize = 10;
+const TANK_LOST_LINK: &str = "tank_lost_link";
 
 /// Add downloaded dives to the logbook, into the entry of the same dive if
 /// another computer logged it. Returns how many went into an existing entry.
@@ -71,7 +72,9 @@ fn interval(dive: &DiveLog) -> Option<u32> {
     steps.get(steps.len() / 2).copied()
 }
 
-fn merge(existing: DiveLog, incoming: DiveLog) -> DiveLog {
+fn merge(mut existing: DiveLog, mut incoming: DiveLog) -> DiveLog {
+    without_transmitter(&mut existing);
+    without_transmitter(&mut incoming);
     let incoming_is_finer = match (interval(&existing), interval(&incoming)) {
         (None, Some(_)) => true,
         (Some(old), Some(new)) => new < old,
@@ -239,6 +242,23 @@ fn nearest(samples: &[Sample], time_s: i64) -> Option<usize> {
         (Some(before), Some(after)) if distance(before) <= distance(after) => Some(before),
         (_, Some(after)) => Some(after),
         (before, None) => before,
+    }
+}
+
+/// A computer that logged no tank pressure had no transmitter on the dive,
+/// only one it still expects: its alarm that the transmitter is lost would
+/// read as if the transmitter of the other computer were.
+fn without_transmitter(dive: &mut DiveLog) {
+    let has_pressure = dive
+        .samples
+        .iter()
+        .any(|sample| sample.pressure_bar.is_some() || sample.pressure2_bar.is_some());
+    if has_pressure {
+        return;
+    }
+    dive.alarms.retain(|alarm| alarm != TANK_LOST_LINK);
+    for sample in &mut dive.samples {
+        sample.alarms.retain(|alarm| alarm != TANK_LOST_LINK);
     }
 }
 
@@ -413,6 +433,43 @@ mod tests {
             assert_eq!(dives.len(), 1);
             check_merged(&dives[0]);
         }
+    }
+
+    fn lost_link(dive: &DiveLog) -> (bool, usize) {
+        let lost = |alarms: &[String]| alarms.iter().any(|alarm| alarm == TANK_LOST_LINK);
+        let samples = dive.samples.iter().filter(|sample| lost(&sample.alarms));
+        (lost(&dive.alarms), samples.count())
+    }
+
+    #[test]
+    fn a_computer_without_its_transmitter_does_not_say_it_is_lost() {
+        // The Sirius expects its transmitter all dive long, the DSX has one
+        let mut sirius = sirius();
+        sirius.alarms.push(TANK_LOST_LINK.to_string());
+        for sample in &mut sirius.samples {
+            sample.pressure_bar = None;
+            sample.alarms.push(TANK_LOST_LINK.to_string());
+        }
+        let mut dsx = dsx();
+        for (i, sample) in dsx.samples.iter_mut().enumerate() {
+            sample.pressure_bar = Some(72.0 - i as f64 / 30.0);
+        }
+        for (first, second) in [(sirius.clone(), dsx.clone()), (dsx, sirius)] {
+            let mut dives = vec![first];
+            add_dives(&mut dives, vec![second]);
+            assert_eq!(lost_link(&dives[0]), (false, 0));
+            assert_eq!(dives[0].alarms, ["slow_down"]);
+        }
+    }
+
+    #[test]
+    fn a_transmitter_lost_for_a_while_is_still_told() {
+        let mut sirius = sirius();
+        sirius.alarms.push(TANK_LOST_LINK.to_string());
+        sirius.samples[200].alarms.push(TANK_LOST_LINK.to_string());
+        let mut dives = vec![dsx()];
+        add_dives(&mut dives, vec![sirius]);
+        assert_eq!(lost_link(&dives[0]), (true, 1));
     }
 
     /// The Sirius with its gradient factors and a stop at 3 m from 1000 s,

@@ -79,6 +79,7 @@ All dives go to `dives.json`. A dive already there from another computer, at the
 - The profile comes from the computer that samples more often, 2 s on a DSX against 5 s on a Sirius, with its depths, temperatures and dive time.
 - The other computer fills in what that one lacks, sample by sample once the two profiles are lined up: tank pressure from a transmitter, no-deco time, alarms. So do its dive figures, such as battery levels and gradient factors.
 - Gases come from the computer that knows the tanks.
+- A computer that logged no tank pressure, such as a Sirius whose transmitter stayed ashore, leaves out its alarm that the transmitter is lost.
 - The site, country, buddy and everything else set by hand stay.
 
 Dives more than 10 minutes apart at the start stay separate, so the clocks of both computers must be about right. The originals are not kept apart in the file.
