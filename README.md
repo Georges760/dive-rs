@@ -96,20 +96,20 @@ dive-rs advanced debug                        # test ECOP SDO communication
 dive-rs advanced sdo 0x2000:4                 # read raw SDO objects
 ```
 
-### Correlate with SSI export
+### Correlate with SSI exports
 
-Import dive site, country, and buddy information from an SSI dive log CSV export:
+Import dive site, country, and buddy information from the CSV exports of the SSI dive log. my.DiveSSI.com exports a logbook for each kind of dive, scuba and extended range: give them all.
 
 ```bash
-dive-rs correlate
-dive-rs correlate --ssi "my.DiveSSI.com - mydivelog.csv" --json dives.json
+dive-rs correlate --ssi logbook-scuba-2026-12-14.csv logbook-xr-2026-12-14.csv
+dive-rs correlate --ssi "my.DiveSSI.com - mydivelog.csv" --json dives.json  # older export, one file
 ```
 
 Dives are matched by exact date and time (minute-level).
 
 An SSI entry with no dive at its minute is a dive the watch never handed over: it is imported as a dive of its own, with the date, duration, depth, site and buddy of the logbook, and no profile. An entry that overlaps a dive of the watch is taken for that dive under another start time and left out.
 
-The SSI export glues the buddies of a dive to one another. They are told apart from the rest of the logbook, where each shows on its own or next to others, and written with commas between them, the dive center last.
+The buddies of a dive are written with commas between them, then the SSI pro, then the dive center. The older export, with the whole logbook in one file, glued the buddies to one another: they are told apart from the rest of the logbook, where each shows on its own or next to others.
 
 ### Interactive viewer
 

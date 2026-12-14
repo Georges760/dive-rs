@@ -75,11 +75,13 @@ enum Commands {
         input: PathBuf,
     },
 
-    /// Correlate dive logs with SSI dive log CSV to import site, country, and buddy info
+    /// Correlate dive logs with SSI dive log CSV exports to import site, country, and buddy info
     Correlate {
-        /// Path to SSI dive log CSV export
-        #[arg(short, long, default_value = "my.DiveSSI.com - mydivelog.csv")]
-        ssi: PathBuf,
+        /// SSI dive log CSV exports: one per kind of dive, such as the scuba
+        /// and the extended range logbooks, or the whole logbook of the older
+        /// export
+        #[arg(short, long, num_args = 1.., required = true)]
+        ssi: Vec<PathBuf>,
 
         /// Path to dives.json to enrich
         #[arg(short, long, default_value = "dives.json")]
@@ -1076,7 +1078,7 @@ fn leading_number(field: &str) -> Option<f64> {
 }
 
 /// Parse a CSV line handling quoted fields with escaped quotes.
-fn parse_csv_line(line: &str) -> Vec<String> {
+fn parse_csv_line(line: &str, separator: char) -> Vec<String> {
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -1096,7 +1098,7 @@ fn parse_csv_line(line: &str) -> Vec<String> {
             }
         } else if c == '"' {
             in_quotes = true;
-        } else if c == ',' {
+        } else if c == separator {
             fields.push(current.clone());
             current.clear();
         } else {
@@ -1169,27 +1171,40 @@ fn names_of(block: &str, parts: &HashMap<String, (String, String)>, names: &mut 
     }
 }
 
-/// Parse SSI CSV export into records.
+/// Parse an SSI CSV export into records.
+///
+/// my.DiveSSI.com exports a logbook for each kind of dive (scuba, extended
+/// range), its fields apart by semicolons, with the date and the time, the
+/// buddies, the SSI pro and the dive center in columns of their own. Its
+/// older export had the whole logbook in one file, with commas, the date and
+/// the time in one column, and the buddies, the dive center and the dive
+/// computer in another.
 fn parse_ssi_csv(contents: &str) -> Vec<SsiRecord> {
-    let mut lines = contents.lines();
+    let mut lines = contents.trim_start_matches('\u{feff}').lines();
 
     // Parse header to find column indices
     let header_line = match lines.next() {
         Some(h) => h,
         None => return Vec::new(),
     };
-    let headers = parse_csv_line(header_line);
+    let separator = if header_line.contains(';') { ';' } else { ',' };
+    let headers = parse_csv_line(header_line, separator);
 
     let col = |name: &str| headers.iter().position(|h| h == name);
 
-    // The export has named the date column both ways
+    let time_col = col("Heure");
+    let buddy_cols = ["Equipier", "SSI Pro", "Centre de Formation"].map(col);
+    let whole_logbook = time_col.is_none();
+    // The older export has named the date column both ways
     let date_col = col("Date / Temps")
         .or_else(|| col("Date / Heure"))
+        .or_else(|| col("Date"))
         .unwrap_or(3);
     let site_col = col("Site de plongée").unwrap_or(1);
     let country_col = col("Pays").unwrap_or(2);
     let buddy_col = col("Equipier / Instructor / Center").unwrap_or(9);
-    let activity_col = col("Type d'activité de plongée").unwrap_or(4);
+    // The scuba logbook has no such column
+    let activity_col = col("Type d'activité de plongée").or(whole_logbook.then_some(4));
     let duration_col = col("Durée").unwrap_or(7);
     let depth_col = col("Profondeur").unwrap_or(8);
 
@@ -1197,9 +1212,11 @@ fn parse_ssi_csv(contents: &str) -> Vec<SsiRecord> {
     // The blocks of the buddy column, record by record
     let mut blocks = Vec::new();
     for (line_num, line) in lines.enumerate() {
-        let fields = parse_csv_line(line);
-        let max_col = *[date_col, site_col, country_col, buddy_col]
-            .iter()
+        let fields = parse_csv_line(line, separator);
+        let max_col = [date_col, site_col, country_col]
+            .into_iter()
+            .chain(time_col)
+            .chain(whole_logbook.then_some(buddy_col))
             .max()
             .unwrap();
         if fields.len() <= max_col {
@@ -1210,40 +1227,65 @@ fn parse_ssi_csv(contents: &str) -> Vec<SsiRecord> {
             continue;
         }
 
-        let datetime =
-            match chrono::NaiveDateTime::parse_from_str(fields[date_col].trim(), "%d. %b %Y %H:%M")
-            {
-                Ok(dt) => dt,
-                Err(e) => {
-                    eprintln!(
-                        "Warning: skipping CSV line {} (bad date {:?}: {})",
-                        line_num + 2,
-                        fields[date_col],
-                        e
-                    );
-                    continue;
-                }
-            };
+        let field = |col: Option<usize>| {
+            col.and_then(|col| fields.get(col))
+                .map_or("", |field| field.trim())
+        };
+
+        // "22. Nov 2026 10:11" in the older export, "22 Nov 2026" and
+        // "10:11" in the other
+        let when = match time_col {
+            Some(_) => format!("{} {}", field(Some(date_col)), field(time_col)),
+            None => field(Some(date_col)).to_string(),
+        };
+        let datetime = ["%d. %b %Y %H:%M", "%d %b %Y %H:%M"]
+            .into_iter()
+            .find_map(|format| chrono::NaiveDateTime::parse_from_str(&when, format).ok());
+        let Some(datetime) = datetime else {
+            eprintln!(
+                "Warning: skipping CSV line {} (bad date {when:?})",
+                line_num + 2
+            );
+            continue;
+        };
 
         // What only an imported dive needs; a freedive has no duration
-        let field = |col: usize| fields.get(col).map_or("", |field| field.trim());
-        let minutes = leading_number(field(duration_col)).unwrap_or(0.0);
+        let minutes = leading_number(field(Some(duration_col))).unwrap_or(0.0);
 
-        blocks.push(buddy_blocks(&fields[buddy_col]));
+        blocks.push(if whole_logbook {
+            buddy_blocks(field(Some(buddy_col)))
+        } else {
+            // The buddies and the SSI pros have commas between them; the
+            // dive center is one name
+            let [buddies, pros, center] = buddy_cols.map(field);
+            let mut names: Vec<String> = Vec::new();
+            for name in buddies.split(',').chain(pros.split(',')).chain([center]) {
+                let name = name.trim();
+                if !name.is_empty() && !names.iter().any(|known| known == name) {
+                    names.push(name.to_string());
+                }
+            }
+            names
+        });
         records.push(SsiRecord {
             datetime,
-            site: fields[site_col].trim().to_string(),
-            country: fields[country_col].trim().to_string(),
+            site: field(Some(site_col)).to_string(),
+            country: field(Some(country_col)).to_string(),
             buddy: String::new(),
             freedive: field(activity_col).contains("Apnée"),
             duration_s: (minutes * 60.0) as u32,
-            max_depth_m: leading_number(field(depth_col)).unwrap_or(0.0),
+            max_depth_m: leading_number(field(Some(depth_col))).unwrap_or(0.0),
         });
     }
 
-    // Buddies and dive center, one name after the other. Which blocks hold
-    // several names only shows with the whole logbook at hand.
-    let parts = glued_names(&blocks.iter().flatten().cloned().collect());
+    // Buddies and dive center, one name after the other. Which blocks of
+    // the older export hold several names only shows with the whole logbook
+    // at hand; the other export has them apart.
+    let parts = if whole_logbook {
+        glued_names(&blocks.iter().flatten().cloned().collect())
+    } else {
+        HashMap::new()
+    };
     for (record, blocks) in records.iter_mut().zip(&blocks) {
         let mut names = Vec::new();
         for block in blocks {
@@ -1261,7 +1303,7 @@ fn parse_ssi_csv(contents: &str) -> Vec<SsiRecord> {
 /// the entry kept, may have started a minute or two apart.
 const SSI_START_GAP_MIN: i64 = 5;
 
-fn cmd_correlate(csv_path: PathBuf, json_path: PathBuf) -> Result<()> {
+fn cmd_correlate(csv_paths: Vec<PathBuf>, json_path: PathBuf) -> Result<()> {
     use chrono::{Datelike, Timelike};
 
     // Load dives.json
@@ -1270,15 +1312,19 @@ fn cmd_correlate(csv_path: PathBuf, json_path: PathBuf) -> Result<()> {
     let mut data: DiveData = serde_json::from_str(&json_contents)
         .with_context(|| format!("Failed to parse {}", json_path.display()))?;
 
-    // Parse SSI CSV
-    let csv_contents = std::fs::read_to_string(&csv_path)
-        .with_context(|| format!("Failed to read {}", csv_path.display()))?;
-    let ssi_records = parse_ssi_csv(&csv_contents);
-    eprintln!(
-        "Parsed {} SSI record(s) from {}",
-        ssi_records.len(),
-        csv_path.display()
-    );
+    // Parse the SSI CSV exports
+    let mut ssi_records = Vec::new();
+    for csv_path in &csv_paths {
+        let csv_contents = std::fs::read_to_string(csv_path)
+            .with_context(|| format!("Failed to read {}", csv_path.display()))?;
+        let records = parse_ssi_csv(&csv_contents);
+        eprintln!(
+            "Parsed {} SSI record(s) from {}",
+            records.len(),
+            csv_path.display()
+        );
+        ssi_records.extend(records);
+    }
 
     // Build lookup by (year, month, day, hour, minute)
     let minute = |datetime: chrono::NaiveDateTime| {
@@ -2015,7 +2061,7 @@ mod tests {
         )
         .unwrap();
 
-        cmd_correlate(ssi, json.clone()).unwrap();
+        cmd_correlate(vec![ssi], json.clone()).unwrap();
 
         let dives = read_dives(&json);
         assert_eq!(
@@ -2044,7 +2090,7 @@ mod tests {
         )
         .unwrap();
 
-        cmd_correlate(ssi, json.clone()).unwrap();
+        cmd_correlate(vec![ssi], json.clone()).unwrap();
 
         // The dive gets the entry, which is not imported as another dive
         let dives = read_dives(&json);
@@ -2103,7 +2149,7 @@ mod tests {
         )
         .unwrap();
 
-        cmd_correlate(ssi.clone(), json.clone()).unwrap();
+        cmd_correlate(vec![ssi.clone()], json.clone()).unwrap();
 
         // In the file by date: the two imported dives, which the Sirius has
         // no number for, then its own
@@ -2135,13 +2181,81 @@ mod tests {
         assert_eq!(dives[3].buddy.as_deref(), Some("Serge MAS"));
 
         // A second run finds them all in place
-        cmd_correlate(ssi, json.clone()).unwrap();
+        cmd_correlate(vec![ssi], json.clone()).unwrap();
         assert_eq!(read_dives(&json).len(), 4);
 
         // With no profile, the imported dives are not for the FIT export
         let output = dir.join("fit");
         cmd_fit(json, output.clone(), None, None, None, 0, 1).unwrap();
         assert_eq!(std::fs::read_dir(&output).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn correlate_reads_the_logbook_of_each_kind_of_dive() {
+        let dir = scratch("correlate-kinds");
+        let (json, scuba, xr) = (
+            dir.join("dives.json"),
+            dir.join("logbook-scuba.csv"),
+            dir.join("logbook-xr.csv"),
+        );
+        write_dives(&json);
+        std::fs::write(
+            &scuba,
+            concat!(
+                "\u{feff}N°;Date;Heure;\"Site de plongée\";Pays;\"Type de plongée\";",
+                "\"Plongée de Spécialité\";Profondeur;Durée;\"Température de l'eau\";",
+                "Equipier;\"SSI Pro\";\"Centre de Formation\";Validation\n",
+                // The dive of the Sirius
+                "100;\"26 Oct 2025\";12:21;\"Red Rocks\";Croatie;Exploration;;\"24 m\";",
+                "\"45 min\";\"21 °C\";\"Anna Weber, Tom Hale\";;Venus;\"Venus, Kaštel\"\n",
+                // A dive from before it, with the buddy as SSI pro as well
+                "12;\"18 Jun 2022\";11:54;\"La muraillette\";France;Formation;;\"18.2 m\";",
+                "\"31 min\";\"19 °C\";\"Tom Hale\";\"Tom Hale\";;\"Tom Hale #12345\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &xr,
+            concat!(
+                "\u{feff}N°;Date;Heure;\"Site de plongée\";Pays;\"Type d'activité de plongée\";",
+                "Profondeur;Durée;Gaz;\"Plongée avec Décompression\";Equipier;\"SSI Pro\";",
+                "\"Centre de Formation\";Validation\n",
+                "101;\"03 Nov 2025\";09:30;\"Deep Wall\";Croatie;\"Extended Range\";",
+                "\"45.2 m\";\"52 min\";\"21 %\";;;;Venus;\"Venus, Kaštel\"\n",
+            ),
+        )
+        .unwrap();
+
+        cmd_correlate(vec![scuba, xr], json.clone()).unwrap();
+
+        // The two dives from the logbooks only, around those of the Sirius
+        let dives = read_dives(&json);
+        let numbers: Vec<Option<u32>> = dives.iter().map(|dive| dive.sirius_number).collect();
+        assert_eq!(numbers, [None, Some(47), Some(48), None]);
+
+        let sirius = &dives[2];
+        assert_eq!(
+            (sirius.site.as_deref(), sirius.country.as_deref()),
+            (Some("Red Rocks"), Some("Croatie"))
+        );
+        // The buddies, then the dive center
+        assert_eq!(sirius.buddy.as_deref(), Some("Anna Weber, Tom Hale, Venus"));
+
+        let before = &dives[0];
+        assert_eq!(before.datetime.to_string(), "2022-06-18 11:54:00");
+        assert_eq!((before.duration_seconds, before.max_depth_m), (1860, 18.2));
+        assert_eq!(before.buddy.as_deref(), Some("Tom Hale"));
+
+        let extended = &dives[3];
+        assert_eq!(extended.datetime.to_string(), "2025-11-03 09:30:00");
+        assert_eq!(
+            (extended.duration_seconds, extended.max_depth_m),
+            (3120, 45.2)
+        );
+        assert_eq!(extended.dive_mode, DiveMode::Air);
+        assert_eq!(extended.site.as_deref(), Some("Deep Wall"));
+        assert_eq!(extended.buddy.as_deref(), Some("Venus"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
