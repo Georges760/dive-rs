@@ -59,6 +59,8 @@ dive-rs dsx info
 
 Re-running a download is incremental — only new dives are fetched. With `-n N`, on either computer, it stops after the N most recent dives, new or already downloaded, instead of reading every header. The date given to `--since` is remembered for that DSX. Each DSX numbers its dives on its own, so a DSX dive is known by its number and the serial number of the DSX: a second or replacement DSX downloads into the same file.
 
+In sidemount the DSX shows both tanks but logs only the pressure of the one selected on it. Switch tanks on the DSX with each change of regulator: each tank then gets its own pressure, which holds while the other is in use.
+
 ### DSX settings
 
 ```bash

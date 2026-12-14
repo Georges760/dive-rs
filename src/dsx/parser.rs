@@ -242,6 +242,21 @@ impl LogbookEntry {
     }
 }
 
+/// A tank not in use is not breathed: it keeps its last reading, and its
+/// first one before it is first used. Nothing for a tank never read.
+fn hold<'a>(values: impl Iterator<Item = &'a mut Option<f64>>) {
+    let values: Vec<_> = values.collect();
+    let Some(mut last) = values.iter().find_map(|value| **value) else {
+        return;
+    };
+    for value in values {
+        match *value {
+            Some(reading) => last = reading,
+            None => *value = Some(last),
+        }
+    }
+}
+
 /// Parse a dive from its logbook entry and profile region.
 ///
 /// Profile region: 256-byte header, 32-byte samples, 64-byte footer.
@@ -259,7 +274,7 @@ impl LogbookEntry {
 ///   0: gas / tank number in the high nibble, dive mode in the low one
 ///   2: depth (u16 LE, 1/10 ft)
 ///   10: temperature (u16 LE, 1/10 F)
-///   14: tank pressure (u16 LE, psi)
+///   14: tank pressure (u16 LE, psi), of the gas in use only
 pub fn parse_dive(entry: &LogbookEntry, profile: &[u8]) -> Result<DiveLog> {
     if profile.len() < HEADER_SIZE + FOOTER_SIZE {
         bail!("Dive profile too short: {} bytes", profile.len());
@@ -334,12 +349,21 @@ pub fn parse_dive(entry: &LogbookEntry, profile: &[u8]) -> Result<DiveLog> {
         let ndl = read_u16_le(sample, 4);
         let stop = sample[8];
         let tank = sample[0] >> 4;
+        let reading = (tank > 0 && pressure > 0).then_some(pressure as f64 * PSI);
+        // In sidemount the pressure is that of the tank in use, the left one
+        // on gas 1 and the right one on gas 2
+        let (pressure_bar, pressure2_bar) = match (sidemount, tank) {
+            (false, _) | (true, 1) => (reading, None),
+            (true, 2) => (None, reading),
+            _ => (None, None),
+        };
 
         samples.push(Sample {
             time_s,
             depth_m: read_u16_le(sample, 2) as f64 / 10.0 * FEET,
             temp_c: (temperature > 0).then(|| (temperature as f64 / 10.0 - 32.0) * 5.0 / 9.0),
-            pressure_bar: (tank > 0 && pressure > 0).then_some(pressure as f64 * PSI),
+            pressure_bar,
+            pressure2_bar,
             ndl_min: (stop == 0 && ndl < NO_LIMIT_NDL).then_some(ndl as u32),
             deco_time_min: (stop > 0).then_some(read_u16_le(sample, 6) as u32),
             deco_stop_m: (stop > 0).then_some((stop as f64 * FEET).round() as u32),
@@ -349,6 +373,10 @@ pub fn parse_dive(entry: &LogbookEntry, profile: &[u8]) -> Result<DiveLog> {
                 .unwrap_or(0) as u8,
             ..Default::default()
         });
+    }
+    if sidemount {
+        hold(samples.iter_mut().map(|sample| &mut sample.pressure_bar));
+        hold(samples.iter_mut().map(|sample| &mut sample.pressure2_bar));
     }
 
     // The log goes on for minutes after the dive, out of the water
@@ -596,6 +624,45 @@ mod tests {
         assert!(!dive.sidemount && dive.gas_mixes.is_empty());
         assert!(dive.gradient_factors.is_empty());
         assert!(dive_in(MODE_SIDEMOUNT_GAUGE, MODE_SIDEMOUNT_GAUGE).sidemount);
+    }
+
+    /// A sidemount dive on air with a sample per (tank in use, psi).
+    fn sidemount_dive(readings: &[(u8, u16)]) -> DiveLog {
+        let mut raw = logbook_entry(PROFILE_BEGIN, PROFILE_BEGIN + 400);
+        raw[45] = MODE_SIDEMOUNT;
+        let entry = LogbookEntry::parse(&raw).unwrap().unwrap();
+        let mut profile = vec![0u8; HEADER_SIZE + readings.len() * SAMPLE_SIZE + FOOTER_SIZE];
+        profile[0x89 + 2 * 16..][..2].copy_from_slice(&[21, 21]);
+        for (slot, &(tank, psi)) in readings.iter().enumerate() {
+            let sample = &mut profile[HEADER_SIZE + slot * SAMPLE_SIZE..][..SAMPLE_SIZE];
+            sample[0] = tank << 4 | MODE_SIDEMOUNT;
+            sample[14..16].copy_from_slice(&psi.to_le_bytes());
+        }
+        parse_dive(&entry, &profile).unwrap()
+    }
+
+    #[test]
+    fn each_sidemount_tank_has_its_own_pressure() {
+        // No reading yet, tank 1, a switch to tank 2, back to tank 1
+        let dive = sidemount_dive(&[
+            (1, 0),
+            (1, 2900),
+            (1, 2800),
+            (2, 3000),
+            (2, 2900),
+            (1, 2810),
+        ]);
+        let bar = |psi: u16| Some(psi as f64 * PSI);
+        let left: Vec<_> = dive.samples.iter().map(|s| s.pressure_bar).collect();
+        let right: Vec<_> = dive.samples.iter().map(|s| s.pressure2_bar).collect();
+        assert_eq!(left, [2900, 2900, 2800, 2800, 2800, 2810].map(bar));
+        assert_eq!(right, [3000, 3000, 3000, 3000, 2900, 2900].map(bar));
+        let gas: Vec<_> = dive.samples.iter().map(|s| s.gas).collect();
+        assert_eq!(gas, [0, 0, 0, 1, 1, 0]);
+
+        // Never switched: the right tank is not known
+        let dive = sidemount_dive(&[(1, 2900), (1, 2800)]);
+        assert!(dive.samples.iter().all(|s| s.pressure2_bar.is_none()));
     }
 
     #[test]
